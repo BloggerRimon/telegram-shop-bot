@@ -147,6 +147,7 @@ def init_db():
                     PRIMARY KEY (payment_uuid, incident, admin_id)
                 )
             """)
+            cur.execute("CREATE TABLE IF NOT EXISTS wallet_operations (request_key TEXT PRIMARY KEY)")
             # Additive: once-only claims for supplier order transitions.
             cur.execute(
                 """
@@ -186,6 +187,21 @@ def save_state(state: dict):
         with conn.cursor() as cur:
             revision = _write_state(cur, state)
     _state_revision = revision
+
+
+def save_wallet_operation(request_key, state):
+    """Commit the request claim and authoritative wallet snapshot together."""
+    global _state_revision
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO wallet_operations (request_key) VALUES (%s)
+            ON CONFLICT DO NOTHING RETURNING 1
+        """, (request_key,))
+        if cur.fetchone() is None:
+            return False
+        revision = _write_state(cur, state)
+    _state_revision = revision
+    return True
 
 
 def settle_cryptomus_order(payment_uuid, invoice_order_id, order_id, allocation, state):

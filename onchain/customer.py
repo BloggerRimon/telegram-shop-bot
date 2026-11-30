@@ -155,14 +155,14 @@ def _credit_and_reserve(bot, inv):
                 outcome = {"kind": "wallet_fallback", "user_id": uid, "amount": str(amount)}
             else:
                 outcome = {"kind": "manual_order", "user_id": uid, "order_id": reserved["order"]["id"]}
-        elif len(product.get("accounts") or []) < qty or Decimal(str(bot.user_wallet[uid])) < amount:
+        elif len(product.get("accounts") or []) < qty or bot.wallet_balance_usd(uid) < amount:
             outcome = {"kind": "wallet_fallback", "user_id": uid, "amount": str(amount)}
         else:
             display_before = bot.get_display_stock(pid)
             delivered = product["accounts"][:qty]
             del product["accounts"][:qty]
             product["display_stock"] = max(0, display_before - qty)
-            bot.user_wallet[uid] = float(Decimal(str(bot.user_wallet[uid])) - amount)
+            bot.user_wallet[uid] = float(bot.wallet_balance_usd(uid) - amount)
             order = bot.add_order_record(uid, pid, qty, float(amount), "Completed", "Trust Wallet",
                                          delivered_items=delivered)
             order["purchase_reference"] = ref

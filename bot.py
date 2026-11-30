@@ -1995,20 +1995,14 @@ def get_effective_unit_price(product, quantity, user_id: int = None) -> float:
 
 
 def calculate_order_total(product_id: str, quantity: int, user_id: int = None):
-    unit_price = float(get_effective_unit_price(product_id, quantity, user_id))
-    total = unit_price * int(quantity)
-    unit_decimal = safe_decimal(unit_price)
-    total_decimal = safe_decimal(total)
-    if (
-        unit_decimal is None
-        or total_decimal is None
-        or not unit_decimal.is_finite()
-        or not total_decimal.is_finite()
-        or unit_decimal <= 0
-        or total_decimal <= 0
-    ):
+    unit_price = safe_decimal(get_effective_unit_price(product_id, quantity, user_id))
+    if unit_price is None or not unit_price.is_finite() or unit_price <= 0 or int(quantity) <= 0:
         raise ValueError("Calculated order price must be greater than zero.")
-    return unit_price, total
+    total = wallet_usd(unit_price * int(quantity))
+    if total <= 0:
+        raise ValueError("Calculated order price must be greater than zero.")
+    # Existing payment adapters and persisted order records accept JSON numbers.
+    return float(unit_price), float(total)
 
 
 def format_product_price_for_user(product_id: str, user_id: int = None) -> str:
@@ -2037,6 +2031,48 @@ def safe_decimal(value):
         return None
 
 
+def wallet_usd(value):
+    amount = safe_decimal(value)
+    if amount is None or not amount.is_finite():
+        raise ValueError("Invalid USD amount.")
+    try:
+        return amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise ValueError("Invalid USD amount.") from exc
+
+
+def wallet_balance_usd(user_id):
+    return wallet_usd(user_wallet.get(user_id, 0))
+
+
+def wallet_request_key(source):
+    message = getattr(source, "message", None)
+    data = getattr(source, "data", None)
+    if isinstance(getattr(message, "message_id", None), int) and isinstance(getattr(message, "chat_id", None), int):
+        return f"{message.chat_id}:{message.message_id}:{data or 'message'}"
+    return secrets.token_hex(16)
+
+
+def commit_wallet_request(request_key):
+    if USE_DATABASE:
+        return db.save_wallet_operation(request_key, _json_safe(build_state_snapshot()))
+    save_bot_state_strict()
+    return True
+
+
+def wallet_request_recorded(user_id, request_key):
+    return any((tx.get("meta") or {}).get("wallet_request_key") == request_key
+               for tx in user_transactions.get(user_id, ()))
+
+
+def discard_wallet_records(user_id, tx, order=None):
+    user_transactions[user_id].remove(tx)
+    all_transactions.remove(tx)
+    if order is not None:
+        user_orders[user_id].remove(order)
+        all_orders.remove(order)
+
+
 def is_valid_txid_format(txid: str) -> bool:
     txid = txid.strip()
     if len(txid) < 20:
@@ -2059,7 +2095,7 @@ def trongrid_headers():
 
 
 def get_wallet_balance_text(user_id: int) -> str:
-    return f"💰 <b>{t(user_id, 'new_wallet_balance')}:</b> {format_money(user_wallet[user_id])}"
+    return f"💰 <b>{t(user_id, 'new_wallet_balance')}:</b> {format_money(wallet_balance_usd(user_id))}"
 
 
 def normalize_evm_address(addr: str) -> str:
@@ -2568,9 +2604,7 @@ def seller_api_client_legacy_balance(client: dict) -> Decimal:
 def seller_api_client_active_balance(client: dict) -> Decimal:
     linked_user_id = seller_api_client_telegram_user_id(client)
     if linked_user_id is not None:
-        return (safe_decimal(user_wallet.get(linked_user_id, 0.0)) or Decimal("0")).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_UP
-        )
+        return wallet_balance_usd(linked_user_id)
     return seller_api_client_legacy_balance(client)
 
 
@@ -4634,20 +4668,20 @@ def create_paid_manual_order(
             unit_price, total = calculate_order_total(product_id, qty, user_id)
         except (TypeError, ValueError):
             return {"ok": False, "error": "This product has an invalid price."}
-        paid_amount = float(Decimal(str(total)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        paid_amount = wallet_usd(total)
         if expected_total is not None:
             confirmed_amount = Decimal(str(expected_total)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            if Decimal(str(paid_amount)) != confirmed_amount:
+            if paid_amount != confirmed_amount:
                 return {"ok": False, "error": "The product price changed before confirmation. Please review the updated price and try again."}
-        current_balance = float(user_wallet.get(user_id, 0.0))
-        if current_balance + 1e-9 < paid_amount:
+        current_balance = wallet_balance_usd(user_id)
+        if current_balance < paid_amount:
             return {"ok": False, "error": "Wallet balance is not enough."}
 
         order_id = get_next_order_id()
         tx = add_transaction_record(
             user_id,
             "Wallet Purchase",
-            paid_amount,
+            float(paid_amount),
             "Completed",
             {"product_id": product_id, "qty": qty, "manual_delivery": True, "order_id": order_id},
         )
@@ -4659,8 +4693,8 @@ def create_paid_manual_order(
             "product": str(product.get("name") or product_id),
             "qty": qty,
             "unit_price": float(unit_price),
-            "total": paid_amount,
-            "original_amount_paid": paid_amount,
+            "total": float(paid_amount),
+            "original_amount_paid": float(paid_amount),
             "status": MANUAL_AWAITING_STATUS,
             "payment_status": "Paid",
             "delivery_status": MANUAL_AWAITING_STATUS,
@@ -4677,7 +4711,7 @@ def create_paid_manual_order(
         }
         user_orders.setdefault(user_id, []).append(order)
         all_orders.append(order)
-        user_wallet[user_id] = round(current_balance - paid_amount, 2)
+        user_wallet[user_id] = float(current_balance - paid_amount)
         product["display_stock"] = max(0, available - qty)
         try:
             save_bot_state_strict()
@@ -4776,7 +4810,7 @@ def cancel_manual_order_with_refund(order_id: int, admin_id: int) -> dict:
         # A durable/in-memory refund reference means the credit was already
         # applied; retries only finalize persistence and never add it again.
         if existing_tx is None:
-            user_wallet[user_id] = round(float(user_wallet.get(user_id, 0.0)) + amount, 2)
+            user_wallet[user_id] = float(wallet_balance_usd(user_id) + wallet_usd(amount))
             existing_tx = add_transaction_record(
                 user_id,
                 "Manual Order Refund",
@@ -5631,9 +5665,9 @@ def render_balance_adjust_preview(admin_id: int) -> str:
     temp = admin_temp.get(admin_id, {})
     action = temp.get("balance_action", "add")
     target_user_id = int(temp.get("target_user_id"))
-    amount = float(temp.get("balance_amount", 0))
+    amount = wallet_usd(temp.get("balance_amount", 0))
     reason = str(temp.get("balance_reason") or "Admin adjustment").strip()
-    current_balance = float(user_wallet.get(target_user_id, 0.0))
+    current_balance = wallet_balance_usd(target_user_id)
     if action == "add":
         new_balance = current_balance + amount
         action_text = "➕ Add Balance"
@@ -5655,54 +5689,52 @@ def render_balance_adjust_preview(admin_id: int) -> str:
     )
 
 
-def balance_adjust_confirm_keyboard() -> InlineKeyboardMarkup:
+def balance_adjust_confirm_keyboard(nonce) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Confirm Update", callback_data="balance_confirm_update")],
+        [InlineKeyboardButton("✅ Confirm Update", callback_data=f"balance_confirm_update:{nonce}")],
         [InlineKeyboardButton("❌ Cancel", callback_data="admin_cancel_flow")],
     ])
 
 
-def apply_admin_balance_adjustment(admin_id: int):
+def apply_admin_balance_adjustment(admin_id: int, nonce=None):
     temp = admin_temp.get(admin_id, {})
     action = temp.get("balance_action")
-    target_user_id = int(temp.get("target_user_id"))
-    amount = float(temp.get("balance_amount", 0))
+    target_user_id = temp.get("target_user_id")
+    if not is_admin(admin_id) or not target_user_id or action not in {"add", "minus"} or not nonce or nonce != temp.get("balance_nonce"):
+        return False, "This balance confirmation has expired.", 0, 0
+    target_user_id = int(target_user_id)
+    amount = wallet_usd(temp.get("balance_amount", 0))
     reason = str(temp.get("balance_reason") or "Admin adjustment").strip()
-
-    ensure_user(target_user_id)
-    old_balance = float(user_wallet.get(target_user_id, 0.0))
-
-    if amount <= 0:
-        return False, "Invalid amount.", old_balance, old_balance
-
-    if action == "minus" and old_balance < amount:
-        return False, "Insufficient wallet balance. Balance cannot go below $0.00.", old_balance, old_balance
-
-    if action == "add":
-        new_balance = old_balance + amount
-        tx_type = "Admin Credit"
-        tx_amount = amount
-    else:
-        new_balance = old_balance - amount
-        tx_type = "Admin Deduct"
-        tx_amount = -amount
-
-    user_wallet[target_user_id] = round(new_balance, 2)
-    add_transaction_record(
-        target_user_id,
-        tx_type,
-        tx_amount,
-        "Completed",
-        {
-            "admin_id": admin_id,
-            "reason": reason,
-            "old_balance": old_balance,
-            "new_balance": user_wallet[target_user_id],
-        },
-    )
-
-    update_user_profile(target_user_id)
-    return True, "Balance updated successfully.", old_balance, user_wallet[target_user_id]
+    request_key = f"admin:{admin_id}:{nonce}"
+    with topup_credit_lock:
+        ensure_user(target_user_id)
+        old_balance = wallet_balance_usd(target_user_id)
+        if wallet_request_recorded(target_user_id, request_key):
+            return False, "This balance confirmation was already used.", old_balance, old_balance
+        if amount <= 0:
+            return False, "Invalid amount.", old_balance, old_balance
+        if action == "minus" and old_balance < amount:
+            return False, "Insufficient wallet balance. Balance cannot go below $0.00.", old_balance, old_balance
+        signed = amount if action == "add" else -amount
+        new_balance = old_balance + signed
+        stored_balance = user_wallet[target_user_id]
+        user_wallet[target_user_id] = float(new_balance)
+        tx = add_transaction_record(target_user_id, "Admin Credit" if action == "add" else "Admin Deduct",
+                                    float(signed), "Completed", {
+            "admin_id": admin_id, "reason": reason, "old_balance": float(old_balance),
+            "new_balance": float(new_balance), "wallet_request_key": request_key,
+        })
+        saved = False
+        try:
+            saved = commit_wallet_request(request_key)
+        except Exception as exc:
+            print(f"Admin wallet adjustment persistence failed: {type(exc).__name__}")
+        if not saved:
+            user_wallet[target_user_id] = stored_balance
+            discard_wallet_records(target_user_id, tx)
+            return False, "The balance update could not be confirmed.", old_balance, old_balance
+        update_user_profile(target_user_id)
+        return True, "Balance updated successfully.", old_balance, new_balance
 
 
 # =========================
@@ -10515,6 +10547,8 @@ def render_product_details(product_id: str, user_id: int = None) -> str:
 def render_buy_summary(product_id: str, qty: int, wallet_balance: float, user_id: int = None) -> str:
     product = PRODUCTS[product_id]
     unit_price, total = calculate_order_total(product_id, qty, user_id)
+    wallet_balance = wallet_usd(wallet_balance)
+    total = wallet_usd(total)
     remaining = wallet_balance - total
     manual_checkout_note = (
         "🤝 <b>Manual Delivery:</b> Delivery is not instant. Contact Support with the Order ID after payment.\n"
@@ -10936,7 +10970,7 @@ def render_pending_manual_deposits() -> str:
 
 def render_users_admin() -> str:
     total_users = len(all_users)
-    total_wallet = sum(user_wallet.values()) if user_wallet else 0.0
+    total_wallet = sum((wallet_usd(balance) for balance in user_wallet.values()), Decimal(0))
     return (
         "👤 <b>USERS ADMIN</b>\n\n"
         f"<b>Total Users:</b> {total_users}\n"
@@ -10984,7 +11018,7 @@ def render_user_details_page(page: int = 0, per_page: int = 25):
 
 def render_analytics() -> str:
     total_users = len(all_users)
-    total_wallet_balance = sum(user_wallet.values()) if user_wallet else 0.0
+    total_wallet_balance = sum((wallet_usd(balance) for balance in user_wallet.values()), Decimal(0))
 
     completed_orders = [o for o in all_orders if o["status"] in {"Completed", MANUAL_DELIVERED_STATUS}]
     pending_orders = [o for o in all_orders if o["status"] in {"Waiting Manual Confirmation", MANUAL_AWAITING_STATUS, MANUAL_PROCESSING_STATUS}]
@@ -11917,7 +11951,7 @@ def api_shop_product_details_keyboard(mapping: dict, styled: bool = True, user_i
             for quantity in (2, 3, 5, 10):
                 if stock is not None and stock < quantity:
                     continue
-                total = round(api_shop_mapping_price(mapping) * quantity, 2)
+                total = float(wallet_usd(Decimal(str(api_shop_mapping_price(mapping))) * quantity))
                 quantity_buttons.append(make_styled_inline_button(
                     f"x{quantity} — {format_money(total)}",
                     callback_data=f"api_shop_slot_qty_{token}_{quantity}",
@@ -12873,6 +12907,50 @@ async def notify_admin_api_purchase_success(
             print(f"Mapped purchase success alert failed for admin_id={admin_id}: {type(exc).__name__}")
 
 
+def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key):
+    with topup_credit_lock:
+        balance = wallet_balance_usd(user_id)
+        amount = wallet_usd(total)
+        if amount <= 0 or balance < amount or wallet_request_recorded(user_id, request_key):
+            return None
+        previous_balance = user_wallet[user_id]
+        order = add_api_pending_support_order_record(user_id, mapping, quantity, unit_price, total, "reserved")
+        tx = add_transaction_record(user_id, "Wallet Purchase", total, "Reserved", {
+            "order_id": order["id"], "product_type": "api", "api_product_id": mapping.get("api_product_id"),
+            "qty": quantity, "wallet_request_key": request_key,
+        })
+        user_wallet[user_id] = float(balance - amount)
+        saved = False
+        try:
+            saved = commit_wallet_request(request_key)
+        except Exception as exc:
+            print(f"Mapped wallet reservation persistence failed: {type(exc).__name__}")
+        if not saved:
+            user_wallet[user_id] = previous_balance
+            discard_wallet_records(user_id, tx, order)
+            return None
+        return order, tx
+
+
+def release_unsent_wallet_purchase(user_id, total, order, tx):
+    with topup_credit_lock:
+        previous_balance = user_wallet[user_id]
+        records = [(user_transactions[user_id], tx), (all_transactions, tx),
+                   (user_orders[user_id], order), (all_orders, order)]
+        positions = [entries.index(record) for entries, record in records]
+        user_wallet[user_id] = float(wallet_balance_usd(user_id) + wallet_usd(total))
+        discard_wallet_records(user_id, tx, order)
+        try:
+            save_bot_state_strict()
+        except Exception as exc:
+            user_wallet[user_id] = previous_balance
+            for (entries, record), position in zip(records, positions):
+                entries.insert(position, record)
+            print(f"Mapped wallet release requires review: {type(exc).__name__}")
+            return False
+        return True
+
+
 async def handle_api_purchase_failure(
     context,
     user_id: int,
@@ -12881,23 +12959,18 @@ async def handle_api_purchase_failure(
     unit_price: float,
     total: float,
     error,
+    reservation,
     customer_emails: list = None,
     activation_results: list = None,
     partial_delivered_items: list = None,
 ):
     category = api_purchase_failure_category(error)
     order_code = str(getattr(error, "order_code", "") or "").strip()
-    user_wallet[user_id] -= total
-    update_user_profile(user_id)
-    order = add_api_pending_support_order_record(
-        user_id,
-        mapping,
-        quantity,
-        unit_price,
-        total,
-        category,
-        order_code,
-    )
+    order, tx = reservation
+    order["failure_category"] = category
+    order["updated_at"] = now_dt()
+    if order_code:
+        order.update(payment_reference=order_code, seller_order_code=order_code)
     customer_emails = [str(email) for email in (customer_emails or []) if str(email).strip()]
     activation_results = activation_results or []
     order_codes = [
@@ -12921,19 +12994,10 @@ async def handle_api_purchase_failure(
         ]
     if partial_delivered_items:
         order["delivered_items"] = snapshot_delivered_items(partial_delivered_items)
-    add_transaction_record(
-        user_id,
-        "Wallet Purchase",
-        total,
-        "Completed",
-        {
-            "order_id": order["id"],
-            "product_type": "api",
-            "api_product_id": mapping.get("api_product_id"),
-            "qty": quantity,
-            "fulfillment_status": "pending_support",
-        },
-    )
+    tx.update(status="Completed", updated_at=now_dt())
+    tx["meta"]["fulfillment_status"] = "pending_support"
+    save_bot_state_strict()
+    update_user_profile(user_id)
     user_state[user_id] = {"step": "main"}
     await notify_admin_api_purchase_failure(
         context.bot,
@@ -12990,7 +13054,7 @@ async def notify_unavailable_api_provider(context, user_id: int, mapping: dict) 
     )
 
 
-async def continue_api_shop_purchase(context, user_id: int, callback_token: str, quantity: int):
+async def continue_api_shop_purchase(context, user_id: int, callback_token: str, quantity: int, request_key=None):
     mapping = find_api_shop_mapping(callback_token)
     if mapping is not None and is_jero_mapping(mapping):
         # Jero: quantity -> price/total -> explicit confirmation -> supplier order.
@@ -13014,8 +13078,8 @@ async def continue_api_shop_purchase(context, user_id: int, callback_token: str,
     if validation_error:
         await context.bot.send_message(user_id, f"❌ {validation_error}")
         return
-    total = round(api_shop_mapping_price(mapping) * quantity, 2)
-    if float(user_wallet.get(user_id, 0.0)) < total:
+    total = float(wallet_usd(Decimal(str(api_shop_mapping_price(mapping))) * quantity))
+    if wallet_balance_usd(user_id) < wallet_usd(total):
         await context.bot.send_message(
             user_id,
             f"❌ <b>{t(user_id, 'wallet_not_enough')}</b>\n\n"
@@ -13065,7 +13129,7 @@ async def continue_api_shop_purchase(context, user_id: int, callback_token: str,
             parse_mode="HTML",
         )
         return
-    await process_api_shop_purchase(context, user_id, callback_token, quantity)
+    await process_api_shop_purchase(context, user_id, callback_token, quantity, request_key=request_key)
 
 
 async def process_api_shop_purchase(
@@ -13074,6 +13138,7 @@ async def process_api_shop_purchase(
     callback_token: str,
     quantity: int,
     customer_emails=None,
+    request_key=None,
 ):
     mapping = find_api_shop_mapping(callback_token)
     if mapping is not None and is_jero_mapping(mapping):
@@ -13124,11 +13189,11 @@ async def process_api_shop_purchase(
         customer_emails = []
 
     unit_price = api_shop_mapping_price(mapping)
-    total = round(unit_price * quantity, 2)
+    total = float(wallet_usd(Decimal(str(unit_price)) * quantity))
     if total <= 0:
         await context.bot.send_message(user_id, f"❌ {t(user_id, 'invalid_price')} {t(user_id, 'please_contact_support')}")
         return False
-    if float(user_wallet.get(user_id, 0.0)) < total:
+    if wallet_balance_usd(user_id) < wallet_usd(total):
         await context.bot.send_message(
             user_id,
             f"❌ <b>{t(user_id, 'wallet_not_enough')}</b>\n\n"
@@ -13147,10 +13212,12 @@ async def process_api_shop_purchase(
 
     api_purchase_in_progress.add(user_id)
     try:
-        # Recheck immediately before the irreversible external request.
-        if float(user_wallet.get(user_id, 0.0)) < total:
-            await context.bot.send_message(user_id, f"❌ {t(user_id, 'wallet_not_enough')}")
+        request_key = f"mapped:{user_id}:{request_key or secrets.token_hex(16)}"
+        reservation = reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key)
+        if reservation is None:
+            await context.bot.send_message(user_id, "This wallet payment could not be reserved or was already submitted.")
             return False
+        order, tx = reservation
         activation_results = []
         order_codes = []
         delivered_items = []
@@ -13205,6 +13272,9 @@ async def process_api_shop_purchase(
                     all(api_purchase_failure_category(error) in {"config", "not_sent"} for error in attempt_errors)
                     and not delivered_items
                 ):
+                    if not release_unsent_wallet_purchase(user_id, total, order, tx):
+                        await context.bot.send_message(user_id, "Wallet reservation requires support review.")
+                        return False
                     await notify_unavailable_api_provider(context, user_id, mapping)
                     return False
                 await handle_api_purchase_failure(
@@ -13215,6 +13285,7 @@ async def process_api_shop_purchase(
                     unit_price,
                     total,
                     attempt_errors[0],
+                    reservation,
                     customer_emails,
                     activation_results,
                     delivered_items,
@@ -13237,10 +13308,13 @@ async def process_api_shop_purchase(
             except BuyerAPIError as exc:
                 print(f"Mapped product purchase failed: category={api_purchase_failure_category(exc)}")
                 if api_purchase_failure_category(exc) in {"config", "not_sent"}:
+                    if not release_unsent_wallet_purchase(user_id, total, order, tx):
+                        await context.bot.send_message(user_id, "Wallet reservation requires support review.")
+                        return False
                     await notify_unavailable_api_provider(context, user_id, mapping)
                     return False
                 await handle_api_purchase_failure(
-                    context, user_id, mapping, quantity, unit_price, total, exc
+                    context, user_id, mapping, quantity, unit_price, total, exc, reservation
                 )
                 return False
             except Exception as exc:
@@ -13253,22 +13327,16 @@ async def process_api_shop_purchase(
                     unit_price,
                     total,
                     BuyerAPIError("Unexpected purchase failure.", "unknown"),
+                    reservation,
                 )
                 return False
 
         delivered_items = result["accounts"]
         order_code = result.get("order_code", "")
-        user_wallet[user_id] -= total
-        update_user_profile(user_id)
-        order = add_api_order_record(
-            user_id,
-            mapping,
-            quantity,
-            unit_price,
-            total,
-            delivered_items,
-            order_code,
-        )
+        order.update(status="Completed", delivered_items=snapshot_delivered_items(delivered_items), updated_at=now_dt())
+        order.pop("failure_category", None)
+        if order_code:
+            order.update(payment_reference=order_code, seller_order_code=order_code)
         if customer_emails:
             order["activation_emails"] = customer_emails
         if order_codes:
@@ -13283,18 +13351,7 @@ async def process_api_shop_purchase(
                 }
                 for result_item in activation_results
             ]
-        add_transaction_record(
-            user_id,
-            "Wallet Purchase",
-            total,
-            "Completed",
-            {
-                "order_id": order["id"],
-                "product_type": "api",
-                "api_product_id": mapping.get("api_product_id"),
-                "qty": quantity,
-            },
-        )
+        tx.update(status="Completed", updated_at=now_dt())
 
         remaining_stock = result.get("remaining_stock")
         if remaining_stock is not None:
@@ -13303,6 +13360,8 @@ async def process_api_shop_purchase(
             known_stock = api_shop_mapping_stock(mapping)
             if known_stock is not None:
                 mapping["last_stock"] = max(0, known_stock - quantity)
+        save_bot_state_strict()
+        update_user_profile(user_id)
         try:
             context.application.create_task(notify_admin_api_purchase_success(
                 context.bot,
@@ -13647,7 +13706,7 @@ async def jero_send_confirmation(context, user_id: int, mapping: dict, quantity:
         await context.bot.send_message(user_id, f"❌ {escape_html(error)}", parse_mode="HTML")
         return False
     draft = jero_create_draft(user_id, mapping, quantity, **inputs)
-    if Decimal(str(user_wallet.get(user_id, 0.0))) < Decimal(draft["total"]):
+    if wallet_balance_usd(user_id) < wallet_usd(draft["total"]):
         jero_checkout_drafts.pop(draft["id"], None)
         await context.bot.send_message(
             user_id,
@@ -14719,16 +14778,52 @@ async def send_allocated_accounts(bot, user_id: int, product_id: str, delivered:
 
 
 async def process_wallet_purchase(update_or_query, context: ContextTypes.DEFAULT_TYPE, user_id: int, product_id: str, qty: int, total: float):
-    if user_wallet[user_id] < total:
-        return False
-
-    ok, delivered = await deliver_accounts_to_user(context.bot, user_id, product_id, qty)
-    if not ok:
-        return False
-
-    user_wallet[user_id] -= total
-    add_order_record(user_id, product_id, qty, total, "Completed", "Wallet", delivered_items=delivered)
-    add_transaction_record(user_id, "Wallet Purchase", total, "Completed", {"product_id": product_id, "qty": qty})
+    request_key = f"local:{user_id}:{wallet_request_key(update_or_query)}"
+    amount = wallet_usd(total)
+    with topup_credit_lock:
+        balance = wallet_balance_usd(user_id)
+        product = PRODUCTS.get(product_id, {})
+        accounts = product.get("accounts", [])
+        if (qty <= 0 or amount <= 0 or balance < amount or len(accounts) < qty
+                or wallet_request_recorded(user_id, request_key)):
+            return False
+        delivered = accounts[:qty]
+        previous_display = product.get("display_stock")
+        display = get_display_stock(product_id)
+        previous_balance = user_wallet[user_id]
+        del accounts[:qty]
+        product["display_stock"] = max(0, display - qty)
+        user_wallet[user_id] = float(balance - amount)
+        order = add_order_record(user_id, product_id, qty, float(amount), "Completed", "Wallet", delivered)
+        tx = add_transaction_record(user_id, "Wallet Purchase", float(amount), "Completed", {
+            "product_id": product_id, "qty": qty, "order_id": order["id"], "wallet_request_key": request_key,
+        })
+        saved = False
+        try:
+            saved = commit_wallet_request(request_key)
+        except Exception as exc:
+            print(f"Wallet purchase persistence failed: {type(exc).__name__}")
+        if not saved:
+            accounts[:0] = delivered
+            if previous_display is None:
+                product.pop("display_stock", None)
+            else:
+                product["display_stock"] = previous_display
+            user_wallet[user_id] = previous_balance
+            discard_wallet_records(user_id, tx, order)
+            return False
+    try:
+        await send_allocated_accounts(context.bot, user_id, product_id, delivered)
+    except Exception as exc:
+        print(f"Wallet order {order['id']} delivery outcome requires review: {type(exc).__name__}")
+        await notify_admin_order(context.bot, user_id, product_id, qty, total, "Wallet (delivery requires review)")
+        try:
+            await context.bot.send_message(
+                user_id, f"Order #{order['id']} is paid. Check My Orders or contact support for delivery.",
+            )
+        except Exception as notify_error:
+            print(f"Wallet order {order['id']} status notification failed: {type(notify_error).__name__}")
+        return True
     await notify_admin_order(context.bot, user_id, product_id, qty, total, "Wallet")
 
     msg = (
@@ -16827,7 +16922,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if validation_error:
             await update.message.reply_text(f"❌ {validation_error}\n\n{t(user_id, 'invalid_quantity')}")
             return
-        await continue_api_shop_purchase(context, user_id, callback_token, quantity)
+        await continue_api_shop_purchase(context, user_id, callback_token, quantity, wallet_request_key(update))
         return
 
     if user_mode[user_id] != "admin" and step == "api_shop_customer_email":
@@ -16847,7 +16942,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         await process_api_shop_purchase(
-            context, user_id, callback_token, quantity, customer_emails
+            context, user_id, callback_token, quantity, customer_emails, wallet_request_key(update)
         )
         return
 
@@ -17908,10 +18003,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await send_client_main_text(update, f"❌ <b>{t(user_id, 'promo_disabled')}</b>")
                 return
 
-            amount = float(info["amount"])
-            user_wallet[user_id] += amount
+            amount = wallet_usd(info["amount"])
+            user_wallet[user_id] = float(wallet_balance_usd(user_id) + amount)
             used_promo_codes[user_id].add(promo)
-            add_transaction_record(user_id, "Promo Bonus", amount, "Completed", {"promo_code": promo})
+            add_transaction_record(user_id, "Promo Bonus", float(amount), "Completed", {"promo_code": promo})
 
             info["used_by"] = user_id
             info["used_at"] = now_dt()
@@ -17985,25 +18080,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if step == "balance_amount_input":
-        amount = safe_decimal(text)
-        if amount is None or amount <= 0:
+        try:
+            amount = wallet_usd(text)
+        except ValueError:
+            amount = Decimal(0)
+        if amount <= 0 or amount != safe_decimal(text):
             await update.message.reply_text("❌ <b>Invalid amount.</b> Send a valid number like <code>5</code> or <code>2.50</code>.", parse_mode="HTML")
             return
 
         target_user_id = int(admin_temp[user_id]["target_user_id"])
         action = admin_temp[user_id].get("balance_action")
-        amount_float = float(amount)
-
-        if action == "minus" and float(user_wallet.get(target_user_id, 0.0)) < amount_float:
+        if action == "minus" and wallet_balance_usd(target_user_id) < amount:
             await update.message.reply_text(
                 "❌ <b>Insufficient balance.</b>\n\n"
                 f"Current balance: {format_money(user_wallet.get(target_user_id, 0.0))}\n"
-                f"Minus amount: {format_money(amount_float)}",
+                f"Minus amount: {format_money(amount)}",
                 parse_mode="HTML",
             )
             return
 
-        admin_temp[user_id]["balance_amount"] = amount_float
+        admin_temp[user_id]["balance_amount"] = str(amount)
         user_state[user_id] = {"step": "balance_reason_input"}
         await update.message.reply_text(
             "📝 <b>Reason / Note</b>\n\n"
@@ -18025,10 +18121,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         admin_temp[user_id]["balance_reason"] = reason
+        nonce = secrets.token_urlsafe(12)
+        admin_temp[user_id]["balance_nonce"] = nonce
         user_state[user_id] = {"step": "balance_confirm"}
         await update.message.reply_text(
             render_balance_adjust_preview(user_id),
-            reply_markup=balance_adjust_confirm_keyboard(),
+            reply_markup=balance_adjust_confirm_keyboard(nonce),
             parse_mode="HTML",
         )
         return
@@ -18164,7 +18262,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         if is_manual_delivery_product(product_id):
-            if user_wallet[user_id] < total:
+            if wallet_balance_usd(user_id) < wallet_usd(total):
                 await update.message.reply_text(
                     render_buy_summary(product_id, qty, user_wallet[user_id], user_id),
                     reply_markup=InlineKeyboardMarkup([
@@ -18188,7 +18286,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML",
             )
             return
-        if user_wallet[user_id] >= total:
+        if wallet_balance_usd(user_id) >= wallet_usd(total):
             await process_wallet_purchase(update, context, user_id, product_id, qty, total)
             user_state[user_id] = {"step": "main"}
             return
@@ -20446,8 +20544,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_inline_from_callback(query, "🔎 <b>Check User Balance</b>\n\nSend user ID now.", admin_cancel_keyboard())
         return
 
-    if data == "balance_confirm_update":
-        ok, msg, old_balance, new_balance = apply_admin_balance_adjustment(user_id)
+    if data == "balance_confirm_update" or data.startswith("balance_confirm_update:"):
+        ok, msg, old_balance, new_balance = apply_admin_balance_adjustment(user_id, data.partition(":")[2])
         if ok:
             save_bot_state()
             target_user_id = int(admin_temp.get(user_id, {}).get("target_user_id", 0) or 0)
@@ -21899,7 +21997,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 user_back_to_menu_keyboard(user_id=user_id),
                 user_back_to_menu_keyboard(styled=False, user_id=user_id),
             )
-            await continue_api_shop_purchase(context, user_id, callback_token, 1)
+            await continue_api_shop_purchase(context, user_id, callback_token, 1, wallet_request_key(query))
             return
         user_state[user_id] = {"step": "api_shop_quantity", "api_callback_token": callback_token}
         await send_shop_inline_with_style_fallback(
@@ -21935,7 +22033,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user_back_to_menu_keyboard(user_id=user_id),
             user_back_to_menu_keyboard(styled=False, user_id=user_id),
         )
-        await continue_api_shop_purchase(context, user_id, callback_token, quantity)
+        await continue_api_shop_purchase(context, user_id, callback_token, quantity, wallet_request_key(query))
         return
 
     if data.startswith("api_shop_qty_"):
@@ -21962,7 +22060,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 user_back_to_menu_keyboard(user_id=user_id),
                 user_back_to_menu_keyboard(styled=False, user_id=user_id),
             )
-        await continue_api_shop_purchase(context, user_id, callback_token, quantity)
+        await continue_api_shop_purchase(context, user_id, callback_token, quantity, wallet_request_key(query))
         return
 
     if data.startswith("api_shop_custom_"):
@@ -22073,7 +22171,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         if is_manual_delivery_product(product_id):
-            if user_wallet[user_id] < total:
+            if wallet_balance_usd(user_id) < wallet_usd(total):
                 await send_inline_from_callback(
                     query,
                     render_buy_summary(product_id, qty, user_wallet[user_id], user_id),
@@ -22097,7 +22195,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 manual_purchase_confirm_keyboard(nonce, user_id),
             )
             return
-        if user_wallet[user_id] >= total:
+        if wallet_balance_usd(user_id) >= wallet_usd(total):
             await process_wallet_purchase(query, context, user_id, product_id, qty, total)
             user_state[user_id] = {"step": "main"}
             return
