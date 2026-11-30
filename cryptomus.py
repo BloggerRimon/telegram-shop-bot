@@ -31,15 +31,16 @@ def headers(data: Dict[str, Any], merchant_id: str, api_key: str) -> Dict[str, s
 def post(path: str, data: Dict[str, Any], merchant_id: str, api_key: str, timeout: int = 30) -> Dict[str, Any]:
     url = API_BASE.rstrip("/") + path
     body = _compact_json(data)
-    res = requests.post(url, data=body.encode("utf-8"), headers=headers(data, merchant_id, api_key), timeout=timeout)
+    res = requests.post(url, data=body.encode("utf-8"), headers=headers(data, merchant_id, api_key),
+                        timeout=timeout, allow_redirects=False)
     try:
         payload = res.json()
-    except Exception:
-        payload = {"raw": res.text[:1000]}
-    if not res.ok:
-        raise RuntimeError(f"Cryptomus API HTTP {res.status_code}: {payload}")
+    except ValueError:
+        raise RuntimeError("Cryptomus returned an invalid response") from None
+    if not 200 <= res.status_code < 300:
+        raise RuntimeError(f"Cryptomus API HTTP {res.status_code}")
     if isinstance(payload, dict) and payload.get("state") not in (0, "0", None):
-        raise RuntimeError(f"Cryptomus API error: {payload}")
+        raise RuntimeError("Cryptomus rejected the request")
     return payload
 
 

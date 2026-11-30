@@ -12,6 +12,8 @@ import re
 import secrets
 import string
 import time
+from uuid import UUID
+from telegram.error import RetryAfter
 import requests
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
 from datetime import date, datetime, timedelta
@@ -605,6 +607,7 @@ all_transactions = []
 all_users = set()
 user_profiles = {}
 app_instance = None
+cryptomus_delivery_task = None
 
 # =========================
 # PERSISTENT STORAGE
@@ -14663,6 +14666,13 @@ async def deliver_accounts_to_user(bot, user_id: int, product_id: str, qty: int)
     current_display = get_display_stock(product_id)
     product["display_stock"] = max(0, current_display - qty)
 
+    await send_allocated_accounts(bot, user_id, product_id, delivered)
+    return True, delivered
+
+
+async def send_allocated_accounts(bot, user_id: int, product_id: str, delivered: list):
+    product = PRODUCTS.get(product_id) or {"name": product_id}
+    qty = len(delivered)
     lines = [
         f"✅ <b>{t(user_id, 'order_completed')}:</b> {escape_html(localized_product_name(product, user_id))}",
         f"<b>{t(user_id, 'quantity')}:</b> {qty}",
@@ -14701,11 +14711,10 @@ async def deliver_accounts_to_user(bot, user_id: int, product_id: str, qty: int)
         if entities:
             try:
                 await bot.send_message(chat_id=user_id, text=rich_guide.get("text", guide), entities=entities)
-                return True, delivered
+                return
             except Exception as e:
                 print(f"Rich delivery guide send failed for product_id={product_id}; using plain text: {type(e).__name__}")
         await bot.send_message(chat_id=user_id, text=guide)
-    return True, delivered
 
 
 async def process_wallet_purchase(update_or_query, context: ContextTypes.DEFAULT_TYPE, user_id: int, product_id: str, qty: int, total: float):
@@ -15078,6 +15087,8 @@ def save_cryptomus_pending():
 
 
 def create_cryptomus_payment(user_id: int, kind: str, usd_amount: float, network_label: str, ref: str, product_id=None, qty=None) -> dict:
+    if kind == "order" and not USE_DATABASE:
+        raise RuntimeError("Cryptomus orders require PostgreSQL")
     if cm is None:
         raise RuntimeError("cryptomus.py is missing or could not be imported.")
     if not CRYPTOMUS_MERCHANT_ID:
@@ -15088,7 +15099,7 @@ def create_cryptomus_payment(user_id: int, kind: str, usd_amount: float, network
         raise RuntimeError(f"Unsupported Cryptomus network: {network_label}")
 
     # Cryptomus order_id allows alpha, numbers, underscores, dashes only.
-    order_id = f"{kind}_{user_id}_{int(datetime.utcnow().timestamp())}_{random.randint(1000, 9999)}"
+    order_id = f"{kind}_{secrets.token_hex(16)}"
     base_amount = Decimal(str(usd_amount)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
     invoice_amount = (base_amount * (Decimal("100") + CRYPTOMUS_CLIENT_MARKUP_PERCENT) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_UP)
     amount_text = f"{invoice_amount:.2f}"
@@ -15111,7 +15122,10 @@ def create_cryptomus_payment(user_id: int, kind: str, usd_amount: float, network
     result = data.get("result") or data
     uuid = str(result.get("uuid") or "")
     if not uuid:
-        raise RuntimeError(f"Cryptomus did not return uuid: {data}")
+        raise RuntimeError("Cryptomus did not return an invoice UUID")
+    uuid = str(UUID(uuid))
+    if result.get("order_id") != order_id or uuid in CRYPTOMUS_PAYMENTS:
+        raise RuntimeError("Cryptomus returned an unexpected invoice identity")
 
     record = {
         "provider": "Cryptomus",
@@ -15128,6 +15142,7 @@ def create_cryptomus_payment(user_id: int, kind: str, usd_amount: float, network
         "network_code": coin_cfg.get("network"),
         "pay_currency": result.get("payer_currency") or coin_cfg.get("to_currency"),
         "pay_amount": result.get("payer_amount") or result.get("payment_amount"),
+        "accuracy_payment_percent": CRYPTOMUS_ACCURACY_PERCENT,
         "pay_address": result.get("address"),
         "payment_url": result.get("url"),
         "payment_status": result.get("payment_status") or result.get("status") or "check",
@@ -15136,8 +15151,13 @@ def create_cryptomus_payment(user_id: int, kind: str, usd_amount: float, network
         "created_at": result.get("created_at") or datetime.utcnow().isoformat(),
         "raw": data,
     }
-    CRYPTOMUS_PAYMENTS[uuid] = record
-    save_cryptomus_pending()
+    with topup_credit_lock:
+        CRYPTOMUS_PAYMENTS[uuid] = record
+        try:
+            save_bot_state_strict()
+        except Exception:
+            CRYPTOMUS_PAYMENTS.pop(uuid, None)
+            raise
     return record
 
 
@@ -15185,42 +15205,189 @@ def is_cryptomus_failed_status(status: str) -> bool:
     return str(status or "").lower() in {"fail", "wrong_amount", "cancel", "system_fail", "refund_fail", "refund_paid"}
 
 
-def find_latest_cryptomus_record(user_id: int, kind: str = None):
-    records = []
-    for rec in CRYPTOMUS_PAYMENTS.values():
-        if int(rec.get("user_id", 0)) != int(user_id):
-            continue
-        if kind and rec.get("kind") != kind:
-            continue
-        if str(rec.get("uuid")) in CRYPTOMUS_PROCESSED:
-            continue
-        records.append(rec)
-    if not records:
-        return None
-    return records[-1]
+def cryptomus_confirmation_matches(record, result):
+    if (result.get("uuid") != record.get("uuid")
+            or result.get("order_id") != record.get("order_id")
+            or result.get("is_final") is not True
+            or result.get("currency") != "USD"
+            or not is_cryptomus_success_status(result.get("payment_status") or result.get("status"))
+            or result.get("payer_currency") != record.get("pay_currency")):
+        return False
+    try:
+        invoice = Decimal(str(result.get("amount")))
+        expected = Decimal(str(record.get("invoice_amount")))
+        received = Decimal(str(result.get("payment_amount")))
+        quoted = Decimal(str(record.get("pay_amount")))
+        tolerance = Decimal(str(record.get("accuracy_payment_percent", "0")))
+        return (all(value.is_finite() for value in (invoice, expected, received, quoted, tolerance))
+                and invoice == expected > 0 and quoted > 0 and received > 0
+                and 0 <= tolerance < 100 and received >= quoted * (100 - tolerance) / 100)
+    except (ValueError, InvalidOperation):
+        return False
 
 
-def has_completed_cryptomus_payment(user_id: int, kind: str, payment_id: str = "") -> bool:
-    wanted_payment_id = str(payment_id or "").strip()
-    return any(
-        int(record.get("user_id", 0) or 0) == int(user_id)
-        and record.get("kind") == kind
-        and (
-            not wanted_payment_id
-            or str(record.get("uuid") or record.get("payment_id") or "").strip() == wanted_payment_id
+async def alert_cryptomus_review(reason, payment_id):
+    # Payment IDs are canonical UUIDs from our own records.
+    for admin_id in ADMIN_IDS:
+        try:
+            await app_instance.bot.send_message(chat_id=admin_id, text=f"Cryptomus: {reason}. Invoice {payment_id}.")
+        except Exception as exc:
+            print(f"Cryptomus admin alert failed: {type(exc).__name__}")
+
+
+def allocate_cryptomus_order(record, result):
+    """Stage changes in memory and commit them with the unique PostgreSQL claim."""
+    global global_order_id, global_tx_id
+    if not USE_DATABASE or db is None:
+        raise RuntimeError("Cryptomus orders require PostgreSQL")
+    uuid = record["uuid"]
+    user_id = int(record["user_id"])
+    product_id = record["product_id"]
+    qty = int(record["qty"])
+    amount = record["usd_amount"]
+    with topup_credit_lock:
+        if uuid in CRYPTOMUS_PROCESSED or any(
+            tx.get("status") == "Completed"
+            and str((tx.get("meta") or {}).get("provider", "")).lower() == "cryptomus"
+            and (tx.get("meta") or {}).get("payment_id") == uuid
+            for tx in all_transactions
+        ):
+            return "duplicate"
+        product = PRODUCTS.get(product_id)
+        if qty < 1 or not product or len(product.get("accounts", [])) < qty:
+            return "stock"
+        accounts = product["accounts"]
+        allocated = accounts[:qty]
+        old_display = product.get("display_stock")
+        display_before = get_display_stock(product_id)
+        old_order_id, old_tx_id = global_order_id, global_tx_id
+        outcome = None
+        order = tx = None
+        try:
+            del accounts[:qty]
+            product["display_stock"] = max(0, display_before - qty)
+            order = add_order_record(user_id, product_id, qty, amount, "Completed", "Cryptomus", allocated)
+            order["provider_payment_id"] = uuid
+            tx = add_transaction_record(user_id, "Order Payment", amount, "Completed", {
+                "provider": "Cryptomus", "payment_id": uuid, "order_id": order["id"],
+                "invoice_order_id": record["order_id"], "product_id": product_id, "qty": qty,
+                "txid": result.get("txid") or uuid,
+            })
+            CRYPTOMUS_PROCESSED.add(uuid)
+            outcome = db.settle_cryptomus_order(
+                uuid, record["order_id"], order["id"],
+                {"user_id": user_id, "product_id": product_id, "accounts": allocated, "amount": amount},
+                _json_safe(build_state_snapshot()),
+            )
+            return outcome
+        finally:
+            if outcome != "created":
+                accounts[:0] = allocated
+                if old_display is None:
+                    product.pop("display_stock", None)
+                else:
+                    product["display_stock"] = old_display
+                CRYPTOMUS_PROCESSED.discard(uuid)
+                if tx is not None:
+                    all_transactions.remove(tx)
+                    user_transactions[user_id].remove(tx)
+                if order is not None:
+                    all_orders.remove(order)
+                    user_orders[user_id].remove(order)
+                global_order_id, global_tx_id = old_order_id, old_tx_id
+
+
+class CryptomusDeliveryBot:
+    def __init__(self, bot):
+        self.bot = bot
+        self.sent = 0
+
+    def __getattr__(self, name):
+        return getattr(self.bot, name)
+
+    async def send_message(self, *args, **kwargs):
+        message = await self.bot.send_message(*args, **kwargs)
+        self.sent += 1
+        return message
+
+
+async def dispatch_cryptomus_delivery(uuid):
+    job = db.claim_cryptomus_delivery(uuid)
+    if not job:
+        return
+    allocation = job["allocation"]
+    bot = CryptomusDeliveryBot(app_instance.bot)
+    try:
+        await send_allocated_accounts(bot, allocation["user_id"], allocation["product_id"], allocation["accounts"])
+    except RetryAfter as exc:
+        if bot.sent == 0:
+            delay = exc.retry_after
+            db.finish_cryptomus_delivery(uuid, "ready", int(delay.total_seconds() if isinstance(delay, timedelta) else delay) + 1)
+            return
+        db.finish_cryptomus_delivery(uuid, "review")
+        await alert_cryptomus_review("partial delivery requires review", uuid)
+        return
+    except Exception:
+        db.finish_cryptomus_delivery(uuid, "review")
+        await alert_cryptomus_review("delivery outcome requires review", uuid)
+        return
+    db.finish_cryptomus_delivery(uuid, "sent")
+    user_id = allocation["user_id"]
+    product_id = allocation["product_id"]
+    qty = len(allocation["accounts"])
+    amount = allocation["amount"]
+    await notify_admin_order(app_instance.bot, user_id, product_id, qty, amount, "Cryptomus")
+    product = PRODUCTS.get(product_id) or {"name": product_id}
+    try:
+        await app_instance.bot.send_message(
+            chat_id=user_id,
+            text=(
+                f"🎉 <b>{t(user_id, 'payment_verified')}</b>\n\n"
+                f"<b>{t(user_id, 'order_completed')}</b>: {escape_html(localized_product_name(product, user_id))}.\n"
+                f"<b>{t(user_id, 'quantity')}:</b> {qty}\n"
+                f"<b>{t(user_id, 'total')}:</b> {format_money(amount)}"
+            ),
+            parse_mode="HTML",
         )
-        and (
-            str(record.get("uuid") or record.get("payment_id")) in CRYPTOMUS_PROCESSED
-            or bool(record.get("credit_applied"))
-            or str(record.get("payment_status") or "").strip().casefold() in TOPUP_COMPLETED_STATUSES
-        )
-        for record in CRYPTOMUS_PAYMENTS.values()
-    )
+    except Exception as exc:
+        print(f"Cryptomus receipt notification failed: {type(exc).__name__}")
+
+
+async def cryptomus_delivery_worker():
+    while True:
+        try:
+            for uuid in db.flag_interrupted_cryptomus_deliveries():
+                await alert_cryptomus_review("interrupted delivery requires review", uuid)
+            for uuid in db.ready_cryptomus_deliveries():
+                await dispatch_cryptomus_delivery(uuid)
+        except Exception as exc:
+            print(f"Cryptomus delivery worker error: {type(exc).__name__}")
+        await asyncio.sleep(15)
 
 
 async def finalize_cryptomus_record(record: dict, payload: dict = None, credited_by: str = "provider_callback"):
     uuid = str(record.get("uuid") or record.get("payment_id"))
+    if not cryptomus_confirmation_matches(record, payload or {}):
+        await alert_cryptomus_review("payment identity, status or amount mismatch", uuid)
+        return {"rejected": True}
+    if record.get("kind") == "order":
+        outcome = allocate_cryptomus_order(record, payload)
+        if outcome != "created":
+            await alert_cryptomus_review({
+                "duplicate": "duplicate verification",
+                "conflict": "conflicting payment or order identity",
+                "stock": "confirmed order awaiting inventory",
+            }[outcome], uuid)
+        if outcome in ("created", "duplicate") and credited_by != "callback":
+            await dispatch_cryptomus_delivery(uuid)
+        elif outcome == "stock":
+            await app_instance.bot.send_message(
+                chat_id=int(record["user_id"]),
+                text=f"✅ {t(int(record['user_id']), 'delivery_failed')} {t(int(record['user_id']), 'please_contact_support')}",
+            )
+        return {"outcome": outcome}
     if uuid in CRYPTOMUS_PROCESSED:
+        await alert_cryptomus_review("duplicate verification", uuid)
         return {"credited": False, "already_credited": True} if record.get("kind") == "deposit" else None
 
     user_id = int(record["user_id"])
@@ -15255,39 +15422,6 @@ async def finalize_cryptomus_record(record: dict, payload: dict = None, credited
                 parse_mode="HTML",
             )
 
-    elif kind == "order":
-        product_id = record.get("product_id")
-        qty = int(record.get("qty") or 1)
-        ok, delivered = await deliver_accounts_to_user(app_instance.bot, user_id, product_id, qty)
-        if ok:
-            add_order_record(
-                user_id, product_id, qty, amount, "Completed", "Cryptomus", delivered_items=delivered
-            )
-            await notify_admin_order(app_instance.bot, user_id, product_id, qty, amount, "Cryptomus")
-            add_transaction_record(
-                user_id,
-                "Order Payment",
-                amount,
-                "Completed",
-                {"provider": "Cryptomus", "payment_id": uuid, "product_id": product_id, "qty": qty, "txid": txid},
-            )
-            await app_instance.bot.send_message(
-                chat_id=user_id,
-                text=(
-                    f"🎉 <b>{t(user_id, 'payment_verified')}</b>\n\n"
-                    f"<b>{t(user_id, 'order_completed')}</b>: {escape_html(localized_product_name(PRODUCTS[product_id], user_id))}.\n"
-                    f"<b>{t(user_id, 'quantity')}:</b> {qty}\n"
-                    f"<b>{t(user_id, 'total')}:</b> {format_money(amount)}"
-                ),
-                parse_mode="HTML",
-            )
-        else:
-            await app_instance.bot.send_message(
-                chat_id=user_id,
-                text=f"✅ {t(user_id, 'delivery_failed')} {t(user_id, 'please_contact_support')}",
-                parse_mode="HTML",
-            )
-
     CRYPTOMUS_PROCESSED.add(uuid)
     record["payment_status"] = "completed"
     record["completed_at"] = datetime.utcnow().isoformat()
@@ -15302,23 +15436,20 @@ async def handle_cryptomus_webhook(payload: dict):
     status = str(payload.get("status") or payload.get("payment_status") or "").lower()
 
     record = CRYPTOMUS_PAYMENTS.get(uuid)
-    if not record and order_id:
-        for rec in CRYPTOMUS_PAYMENTS.values():
-            if str(rec.get("order_id")) == order_id:
-                record = rec
-                break
-
-    if not record:
-        print("⚠️ Cryptomus webhook received for unknown payment:", payload)
+    if not record or record.get("order_id") != order_id:
+        related = record or next((rec for rec in CRYPTOMUS_PAYMENTS.values() if rec.get("order_id") == order_id), None)
+        if related:
+            await alert_cryptomus_review("webhook invoice identity mismatch", related["uuid"])
+        else:
+            print("Cryptomus webhook received for an unknown invoice")
         return
 
-    record["payment_status"] = status
-    record["last_webhook"] = payload
-    save_cryptomus_pending()
-
     if is_cryptomus_success_status(status):
-        await finalize_cryptomus_record(record, payload, "callback")
-    elif is_cryptomus_failed_status(status):
+        verification = await asyncio.to_thread(get_cryptomus_status, record)
+        outcome = await finalize_cryptomus_record(record, verification.get("result") or verification, "callback")
+        if outcome and (outcome.get("rejected") or outcome.get("outcome") == "stock"):
+            raise RuntimeError("Cryptomus payment could not be settled")
+    elif is_cryptomus_failed_status(status) and uuid not in CRYPTOMUS_PROCESSED:
         user_id = int(record.get("user_id", 0))
         await app_instance.bot.send_message(
             chat_id=user_id,
@@ -15327,38 +15458,53 @@ async def handle_cryptomus_webhook(payload: dict):
         )
 
 
-async def run_cryptomus_manual_verify(query, user_id: int, kind: str):
+async def run_cryptomus_manual_verify(query, user_id: int, kind: str = None, payment_id: str = ""):
     state = user_state.setdefault(user_id, {})
-    if state.get("verify_in_progress"):
-        await query.answer(f"⏳ {t(user_id, 'processing_purchase')} {t(user_id, 'please_wait')}", show_alert=False)
+    if payment_id:
+        record = CRYPTOMUS_PAYMENTS.get(payment_id)
+    else:
+        # Old messages carry no invoice identifier. Use them only when unambiguous.
+        candidates = [
+            rec for rec in CRYPTOMUS_PAYMENTS.values()
+            if rec.get("user_id") == user_id and rec.get("kind") == kind
+        ]
+        record = candidates[0] if len(candidates) == 1 else None
+        if record is None:
+            pending = [rec for rec in candidates if rec["uuid"] not in CRYPTOMUS_PROCESSED]
+            if pending:
+                buttons = [
+                    [InlineKeyboardButton(
+                        f"Verify {format_money(rec['usd_amount'])} · {rec['uuid'][-8:]}",
+                        callback_data=f"cmpay:verify:{rec['uuid']}",
+                    )] for rec in pending[-10:]
+                ]
+                await query.message.reply_text("Choose the invoice you paid.",
+                                               reply_markup=InlineKeyboardMarkup(buttons))
+                return
+    if not record or record.get("user_id") != user_id:
+        await query.message.reply_text(f"Could not identify this payment. Please contact {SUPPORT_USERNAME}.")
         return
-
-    record = find_latest_cryptomus_record(user_id, kind)
-    if not record:
-        if kind == "deposit" and has_completed_cryptomus_payment(
-            user_id,
-            kind,
-            state.get("crypto_payment_id", ""),
-        ):
-            await query.message.reply_text("Payment already confirmed. Wallet was already updated.")
-        else:
-            await query.message.reply_text(f"❌ {t(user_id, 'no_pending_payment')}")
+    kind = record["kind"]
+    if state.get("verify_in_progress"):
+        await alert_cryptomus_review("verification already in progress", record["uuid"])
+        await query.answer(f"⏳ {t(user_id, 'processing_purchase')} {t(user_id, 'please_wait')}", show_alert=False)
         return
 
     state["verify_in_progress"] = True
     try:
         await query.message.reply_text(f"⏳ {t(user_id, 'verifying_payment')}")
-        status_payload = get_cryptomus_status(record)
+        status_payload = await asyncio.to_thread(get_cryptomus_status, record)
         result = status_payload.get("result") or status_payload
         status = str(result.get("payment_status") or result.get("status") or "").lower()
-        record["payment_status"] = status
-        record["last_status_check"] = status_payload
-        save_cryptomus_pending()
 
         if is_cryptomus_success_status(status):
             credit_result = await finalize_cryptomus_record(record, result, "manual_verify")
             if kind == "deposit" and credit_result and credit_result.get("already_credited"):
                 await query.message.reply_text("Payment already confirmed. Wallet was already updated.")
+            elif credit_result and credit_result.get("outcome") == "duplicate":
+                await query.message.reply_text("Payment already recorded. Check My Orders or contact support.")
+            elif credit_result and (credit_result.get("rejected") or credit_result.get("outcome") == "conflict"):
+                await query.message.reply_text(f"Payment requires review. Please contact {SUPPORT_USERNAME}.")
         elif is_cryptomus_failed_status(status):
             await query.message.reply_text(
                 f"❌ Payment status: {status}\n\nPlease create a new payment request or contact live support: {SUPPORT_USERNAME}"
@@ -15370,7 +15516,7 @@ async def run_cryptomus_manual_verify(query, user_id: int, kind: str):
                 f"If it still fails after 10–15 minutes, contact live support: {SUPPORT_USERNAME}"
             )
     except Exception as e:
-        print("Payment manual verify error:", e)
+        print(f"Cryptomus manual verification error: {type(e).__name__}")
         await query.message.reply_text(
             f"❌ Could not check payment right now.\n\nPlease contact live support: {SUPPORT_USERNAME}"
         )
@@ -15396,6 +15542,18 @@ def create_gateway_payment(user_id: int, kind: str, usd_amount: float, network_l
 def gateway_payment_request_keyboard(record, keyboard):
     if str(record.get("provider", "")).lower() == "trust wallet":
         return oc_customer.bind_verify_keyboard(keyboard, record["invoice_id"])
+    if str(record.get("provider", "")).lower() == "cryptomus":
+        rows = []
+        for row in keyboard.inline_keyboard:
+            buttons = []
+            for button in row:
+                if button.callback_data in {"buypay_verify", "deppay_verify"}:
+                    data = button.to_dict()
+                    data["callback_data"] = f"cmpay:verify:{record['uuid']}"
+                    button = type(button).de_json(data, None)
+                buttons.append(button)
+            rows.append(buttons)
+        return InlineKeyboardMarkup(rows)
     return keyboard
 
 
@@ -16048,11 +16206,12 @@ class NowPaymentsWebhookHandler(BaseHTTPRequestHandler):
                 self._send_json(503, {"ok": False, "error": "bot loop not ready"})
                 return
             try:
-                asyncio.run_coroutine_threadsafe(handle_cryptomus_webhook(payload), app_loop)
+                future = asyncio.run_coroutine_threadsafe(handle_cryptomus_webhook(payload), app_loop)
+                future.result(timeout=25)
                 self._send_json(200, {"ok": True})
             except Exception as e:
-                print("Cryptomus webhook schedule error:", e)
-                self._send_json(500, {"ok": False, "error": "internal error"})
+                print(f"Cryptomus webhook processing error: {type(e).__name__}")
+                self._send_json(503, {"ok": False, "error": "payment processing incomplete"})
             return
 
         if clean_path == NOWPAYMENTS_WEBHOOK_PATH:
@@ -16142,7 +16301,7 @@ async def onchain_manual_payment_command(update: Update, context: ContextTypes.D
 
 
 async def post_init(application):
-    global app_loop
+    global app_loop, cryptomus_delivery_task
     app_loop = asyncio.get_running_loop()
     load_bot_state()
     await application.bot.set_my_commands([
@@ -16161,11 +16320,15 @@ async def post_init(application):
     schedule_sales_report_auto_daily(application, first_delay=5)
     schedule_jero_reconciler(application, first_delay=90)
     start_onchain_engine(application)
+    if USE_DATABASE and db is not None:
+        cryptomus_delivery_task = asyncio.create_task(cryptomus_delivery_worker())
 
 
 async def post_shutdown(application):
     global sales_report_auto_task
     tasks = list(seller_api_auto_refresh_tasks.values())
+    if cryptomus_delivery_task is not None:
+        tasks.append(cryptomus_delivery_task)
     if onchain_customer_task is not None:
         tasks.append(onchain_customer_task)
     if onchain_engine_instance is not None:
@@ -18146,6 +18309,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ensure_user(user_id, query.from_user)
 
     if data == "noop":
+        return
+
+    if data.startswith("cmpay:verify:"):
+        context.application.create_task(run_cryptomus_manual_verify(query, user_id, payment_id=data.split(":", 2)[2]))
         return
 
     if data.startswith("ocpay:verify:"):

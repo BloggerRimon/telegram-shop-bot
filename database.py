@@ -9,6 +9,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+_state_revision = 0
 
 
 def _json_default(value):
@@ -121,6 +122,18 @@ def init_db():
             )
             cur.execute("CREATE INDEX IF NOT EXISTS idx_transactions_user_id ON transactions(user_id);")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);")
+            cur.execute("ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS revision BIGINT NOT NULL DEFAULT 0")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS cryptomus_order_deliveries (
+                    payment_uuid UUID PRIMARY KEY,
+                    invoice_order_id TEXT NOT NULL UNIQUE,
+                    order_id BIGINT NOT NULL UNIQUE,
+                    allocation JSONB NOT NULL,
+                    delivery_state TEXT NOT NULL DEFAULT 'ready'
+                        CHECK (delivery_state IN ('ready', 'sending', 'sent', 'review')),
+                    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+            """)
             # Additive: once-only claims for supplier order transitions.
             cur.execute(
                 """
@@ -136,29 +149,104 @@ def init_db():
             )
 
 
+def _write_state(cur, state):
+    cur.execute("""
+        INSERT INTO bot_state (key, value, revision, updated_at)
+        SELECT 'main', %s, 1, NOW()
+        WHERE %s = 0 OR EXISTS (SELECT 1 FROM bot_state WHERE key = 'main')
+        ON CONFLICT (key) DO UPDATE
+        SET value = EXCLUDED.value, revision = bot_state.revision + 1, updated_at = NOW()
+        WHERE bot_state.revision = %s
+        RETURNING revision
+    """, (_to_jsonb(state), _state_revision, _state_revision))
+    row = cur.fetchone()
+    if row is None:
+        raise RuntimeError("Bot state changed in another process; restart to reload it")
+    return row[0]
+
+
 def save_state(state: dict):
-    """Save the full bot state as JSONB. This is safest for your current code structure."""
+    """Save the full state, rejecting snapshots from a stale worker."""
+    global _state_revision
     init_db()
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO bot_state (key, value, updated_at)
-                VALUES ('main', %s, NOW())
-                ON CONFLICT (key)
-                DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
-                """,
-                (_to_jsonb(state),),
-            )
+            revision = _write_state(cur, state)
+    _state_revision = revision
+
+
+def settle_cryptomus_order(payment_uuid, invoice_order_id, order_id, allocation, state):
+    """Commit the payment claim, order, stock deduction and delivery job together."""
+    global _state_revision
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO cryptomus_order_deliveries
+                (payment_uuid, invoice_order_id, order_id, allocation)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT DO NOTHING
+            RETURNING order_id
+        """, (payment_uuid, invoice_order_id, order_id, _to_jsonb(allocation)))
+        if cur.fetchone() is None:
+            cur.execute("""
+                SELECT 1 FROM cryptomus_order_deliveries
+                WHERE payment_uuid = %s AND invoice_order_id = %s
+            """, (payment_uuid, invoice_order_id))
+            return "duplicate" if cur.fetchone() else "conflict"
+        revision = _write_state(cur, state)
+    _state_revision = revision
+    return "created"
+
+
+def ready_cryptomus_deliveries():
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT payment_uuid::text FROM cryptomus_order_deliveries
+            WHERE delivery_state = 'ready' AND next_attempt_at <= NOW()
+            ORDER BY next_attempt_at LIMIT 50
+        """)
+        return [row[0] for row in cur.fetchall()]
+
+
+def claim_cryptomus_delivery(payment_uuid):
+    with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            UPDATE cryptomus_order_deliveries
+            SET delivery_state = 'sending', next_attempt_at = NOW() + INTERVAL '30 minutes'
+            WHERE payment_uuid = %s AND delivery_state = 'ready' AND next_attempt_at <= NOW()
+            RETURNING order_id, allocation
+        """, (payment_uuid,))
+        return cur.fetchone()
+
+
+def flag_interrupted_cryptomus_deliveries():
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("""
+            UPDATE cryptomus_order_deliveries SET delivery_state = 'review'
+            WHERE delivery_state = 'sending' AND next_attempt_at <= NOW()
+            RETURNING payment_uuid::text
+        """)
+        return [row[0] for row in cur.fetchall()]
+
+
+def finish_cryptomus_delivery(payment_uuid, state, retry_seconds=0):
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("""
+            UPDATE cryptomus_order_deliveries
+            SET delivery_state = %s, next_attempt_at = NOW() + %s * INTERVAL '1 second',
+                allocation = CASE WHEN %s = 'sent' THEN '{}'::jsonb ELSE allocation END
+            WHERE payment_uuid = %s AND delivery_state = 'sending'
+        """, (state, retry_seconds, state, payment_uuid))
 
 
 def load_state():
     """Load full bot state. Returns None if database is empty."""
+    global _state_revision
     init_db()
     with get_conn() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SELECT value FROM bot_state WHERE key = 'main';")
+            cur.execute("SELECT value, revision FROM bot_state WHERE key = 'main';")
             row = cur.fetchone()
+            _state_revision = row["revision"] if row else 0
             if not row:
                 return None
             return _restore_datetime(row["value"])
