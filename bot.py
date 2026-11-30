@@ -13437,7 +13437,7 @@ JERO_AUTH_PAUSE_SECONDS = 10 * 60
 JERO_PENDING_STATES = {"reserved", "unknown", "processing"}
 JERO_TERMINAL_STATES = {"completed", "partial", "refunded", "failed", "needs_review"}
 JERO_DELIVERY_STATES = {"completed", "partial"}
-JERO_LOOKUP_NOT_FOUND_CODES = {"invalid_request", "product_not_found", "order_not_found", "not_found"}
+JERO_LOOKUP_NOT_FOUND_CODES = {"order_not_found", "not_found"}
 
 USER_TRANSLATIONS["en"].update({
     "jero_confirm_title": "Confirm your order",
@@ -13964,7 +13964,7 @@ def _jero_finalize(record: dict, result: dict) -> None:
     total = jero_api.money(record["total"])
 
     if status == jero_api.ORDER_STATUS_COMPLETED:
-        if kind != "wordpress" and len(delivered) != quantity:
+        if (kind != "wordpress" and len(delivered) != quantity) or pending_count or (kind == "wordpress" and not record.get("supplier_order_id")):
             _jero_mark_review(record, f"Supplier reported completed with {len(delivered)} of {quantity} deliverable items.")
             return
         if not _jero_claim(record, "final"):
@@ -13972,7 +13972,8 @@ def _jero_finalize(record: dict, result: dict) -> None:
             return
         record["state"] = "completed"
         record["delivered"] = delivered
-        _jero_set_order_status(record, "Completed", "Completed")
+        record["delivery_state"] = "ready"
+        _jero_set_order_status(record, "Paid - Awaiting Delivery", "Completed")
         mapping = api_product_mappings.get(record.get("mapping_key"))
         known_stock = api_shop_mapping_stock(mapping) if isinstance(mapping, dict) else None
         if known_stock is not None and not kind:
@@ -14008,8 +14009,9 @@ def _jero_finalize(record: dict, result: dict) -> None:
         _jero_refund(record, unit_price * refunded_count, "supplier_partial_refund")
         record["state"] = "partial"
         record["delivered"] = delivered
+        record["delivery_state"] = "ready"
         record["refunded_items"] = refunded_count
-        _jero_set_order_status(record, "Partially Completed", "Completed")
+        _jero_set_order_status(record, "Paid - Awaiting Delivery", "Completed")
         return
 
 
@@ -14019,15 +14021,32 @@ def jero_apply_result_sync(external_order_id: str, result: dict, source: str = "
         record = jero_orders.get(external_order_id)
         if record is None:
             return {}
+        supplier_reference = result.get("external_order_id")
+        product_id = result.get("product_id")
+        supplier_order_id = str(result.get("order_id") or "")
+        mismatch = ((supplier_reference and supplier_reference != external_order_id)
+                    or (product_id and str(product_id) != str(record.get("api_product_id") or record.get("payload", {}).get("product_id"))))
         if record.get("state") in JERO_TERMINAL_STATES:
+            if (not mismatch and record.get("state") in {"failed", "refunded"}
+                    and (result.get("charge_evidence") or result.get("delivered"))):
+                record["reconciliation_required"] = True
+                record["review_reason"] = "Supplier evidence conflicts with the recorded refund. Manual reconciliation required."
+                save_bot_state_strict()
+            return record
+        reused_order = supplier_order_id and any(
+            key != external_order_id and other.get("provider_id") == record["provider_id"]
+            and str(other.get("supplier_order_id") or "") == supplier_order_id
+            for key, other in jero_orders.items() if isinstance(other, dict)
+        )
+        if mismatch or reused_order:
+            _jero_mark_review(record, "Supplier response order or product identity mismatch.")
+            save_bot_state_strict()
             return record
         if result.get("order_id"):
             record["supplier_order_id"] = str(result["order_id"])[:64]
         for key in ("total", "balance", "refund_amount"):
             if result.get(key) is not None:
                 record[f"supplier_{key}"] = result[key]
-        if result.get("message"):
-            record["supplier_message"] = result["message"][:300]
         record["last_result_source"] = source
         record["reporting_version"] = 2
         record["updated_at"] = datetime.now().isoformat(timespec="seconds")
@@ -14060,6 +14079,8 @@ def jero_settle_rejected_sync(external_order_id: str, exc) -> dict:
         record = jero_orders.get(external_order_id)
         if record is None or record.get("state") in JERO_TERMINAL_STATES:
             return record or {}
+        if exc.code != "config" and not exc.rejected_order:
+            return record
         if not _jero_claim(record, "final"):
             _jero_mark_review(record, "Another bot instance already finalized this order.")
         else:
@@ -14147,9 +14168,28 @@ async def _jero_notify_admins(bot, record: dict, title: str) -> None:
 
 
 async def jero_deliver(bot, external_order_id: str) -> bool:
-    record = jero_orders.get(external_order_id)
-    if not record or record.get("state") not in JERO_DELIVERY_STATES or record.get("delivery_sent"):
-        return False
+    with jero_order_lock, topup_credit_lock:
+        record = jero_orders.get(external_order_id)
+        if not record or record.get("state") not in JERO_DELIVERY_STATES or record.get("delivery_sent"):
+            return False
+        if record.get("delivery_state") == "sending" and record.get("next_check_at", 0) <= _jero_now():
+            record["delivery_state"] = "review"
+            _jero_mark_review(record, "Telegram delivery was interrupted and may have been accepted.")
+            _jero_set_order_status(record, "Paid - Delivery Needs Review")
+            save_bot_state_strict()
+            return False
+        if record.get("delivery_state") != "ready":
+            return False
+        record["delivery_state"] = "sending"
+        record["next_check_at"] = _jero_now() + 300
+        try:
+            save_bot_state_strict()
+        except Exception as exc:
+            record["delivery_state"] = "review"
+            _jero_mark_review(record, "Delivery claim could not be persisted.")
+            _jero_set_order_status(record, "Paid - Delivery Needs Review")
+            print(f"Jero delivery claim failed: {type(exc).__name__}")
+            return False
     user_id = int(record["user_id"])
     kind = record.get("kind") or ""
     lines = [
@@ -14159,8 +14199,6 @@ async def jero_deliver(bot, external_order_id: str) -> bool:
     ]
     if kind == "wordpress":
         lines.extend(["", f"🛠 <b>{t(user_id, 'jero_wp_completed')}</b>"])
-        if record.get("supplier_message"):
-            lines.append(escape_html(record["supplier_message"]))
     else:
         lines.extend(["", f"🔐 <b>{t(user_id, 'account_details')}:</b>", ""])
         lines.extend(f"<code>{escape_html(item)}</code>" for item in record.get("delivered") or [])
@@ -14172,16 +14210,35 @@ async def jero_deliver(bot, external_order_id: str) -> bool:
             f"↩️ Refunded items: {int(record.get('refunded_items', 0))} — "
             f"{format_money(float(record.get('refunded_amount') or 0))} returned to your wallet.",
         ])
+    delivery_bot = DeliverySendTracker(bot)
     try:
-        await send_html_lines(bot, user_id, lines)
+        await send_html_lines(delivery_bot, user_id, lines)
+    except Exception as exc:
+        with jero_order_lock, topup_credit_lock:
+            record["delivery_attempts"] = int(record.get("delivery_attempts", 0) or 0) + 1
+            record["delivery_last_error"] = type(exc).__name__
+            pre_send_failure = isinstance(exc, RetryAfter) or (
+                isinstance(exc, NetworkError) and isinstance(
+                    exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout),
+                )
+            )
+            if pre_send_failure and delivery_bot.sent == 0 and record["delivery_attempts"] < 4:
+                delay = exc.retry_after if isinstance(exc, RetryAfter) else 30
+                seconds = delay.total_seconds() if isinstance(delay, timedelta) else delay
+                record["delivery_state"] = "ready"
+                record["next_check_at"] = _jero_now() + max(30, seconds)
+            else:
+                record["delivery_state"] = "review"
+                _jero_mark_review(record, "Telegram delivery failed or may have been partially sent.")
+                _jero_set_order_status(record, "Paid - Delivery Needs Review")
+            save_bot_state_strict()
+        return False
+    with jero_order_lock, topup_credit_lock:
+        record["delivery_state"] = "sent"
         record["delivery_sent"] = True
         record["delivered_at"] = datetime.now().isoformat(timespec="seconds")
-    except Exception as exc:
-        record["delivery_attempts"] = int(record.get("delivery_attempts", 0) or 0) + 1
-        record["delivery_last_error"] = type(exc).__name__
-        record["next_check_at"] = _jero_now() + min(600, 30 * (2 ** min(5, record["delivery_attempts"])))
-        save_bot_state()
-        return False
+        _jero_set_order_status(record, "Partially Completed" if record["state"] == "partial" else "Completed")
+        save_bot_state_strict()
     try:
         await bot.send_message(
             user_id,
@@ -14270,14 +14327,16 @@ async def jero_submit_order(bot, external_order_id: str, resend: bool = False) -
     except jero_api.JeroAPIError as exc:
         _jero_note_error(provider_id, exc)
         record["sent_once"] = True
-        if exc.rejected_order:
+        if exc.rejected_order and not resend:
             record = await asyncio.to_thread(jero_settle_rejected_sync, external_order_id, exc)
         else:
             with jero_order_lock:
                 record["state"] = "unknown"
-                record["last_error"] = jero_api.redact(str(exc))[:200]
+                record["last_error"] = exc.code
+                if exc.code == "insufficient_balance" or exc.rejected_order:
+                    record["lookup_only"] = True
                 record["next_check_at"] = _jero_now() + 20
-            save_bot_state()
+                save_bot_state_strict()
             await _jero_notify_once(bot, record, "processing", f"⏳ {t(int(record['user_id']), 'jero_order_pending')}")
         await jero_after_update(bot, record)
         return record
@@ -14306,10 +14365,13 @@ async def jero_reconcile_one(bot, external_order_id: str, allow_resend: bool = T
         code = getattr(exc, "code", "config") if isinstance(exc, jero_api.JeroAPIError) else "config"
         if isinstance(exc, jero_api.JeroAPIError):
             _jero_note_error(provider_id, exc)
-        record["last_error"] = jero_api.redact(str(exc))[:200]
+        record["last_error"] = code
         can_resend = (
             allow_resend
             and code in JERO_LOOKUP_NOT_FOUND_CODES
+            and not record.get("lookup_only")
+            and not record.get("supplier_order_id")
+            and _buyer_api_bool_value(api_product_mappings.get(record.get("mapping_key"), {}).get("enabled"))
             and record.get("state") in {"reserved", "unknown"}
             and int(record.get("resends", 0) or 0) < JERO_MAX_RESENDS
             and (record.get("kind") != "wordpress" or _jero_get_secret(external_order_id))
@@ -14354,7 +14416,7 @@ async def jero_reconcile_once(bot) -> None:
         customer_pending = customer_key and customer_key not in record.get("customer_notified", [])
         if state in JERO_PENDING_STATES and due:
             await jero_reconcile_one(bot, external_order_id)
-        elif state in JERO_DELIVERY_STATES and not record.get("delivery_sent") and due:
+        elif state in JERO_DELIVERY_STATES and record.get("delivery_state") in {"ready", "sending"} and due:
             await jero_after_update(bot, record)
         elif state in JERO_TERMINAL_STATES and (record.get("reporting_version") == 2 or state == "needs_review"):
             if (admin_pending or customer_pending) and (state not in JERO_DELIVERY_STATES or record.get("delivery_sent")):
@@ -14588,6 +14650,7 @@ def jero_unresolved_orders() -> list:
         if isinstance(record, dict) and (
             record.get("state") in JERO_PENDING_STATES
             or record.get("state") == "needs_review"
+            or record.get("reconciliation_required")
             or (record.get("state") in JERO_DELIVERY_STATES and not record.get("delivery_sent"))
         )
     ]
@@ -14615,6 +14678,17 @@ def render_jero_orders_panel() -> str:
         "unless the supplier confirms the outcome.",
     ])
     return "\n".join(lines)
+
+
+def jero_order_review_keyboard() -> InlineKeyboardMarkup:
+    recent = sorted((record for record in jero_orders.values()
+                     if record.get("state") in {"failed", "refunded"}),
+                    key=lambda record: int(record["order_id"]), reverse=True)[:10]
+    rows = [[InlineKeyboardButton(f"Check supplier for #{record['order_id']}",
+                                  callback_data=f"jero_audit:{record['external_order_id']}")]
+            for record in recent]
+    rows.extend(seller_api_provider_keyboard().inline_keyboard)
+    return InlineKeyboardMarkup(rows)
 
 
 def _jero_mapping_snapshot_fields(product: dict) -> dict:
@@ -15456,7 +15530,7 @@ def allocate_cryptomus_order(record, result):
                 global_order_id, global_tx_id = old_order_id, old_tx_id
 
 
-class CryptomusDeliveryBot:
+class DeliverySendTracker:
     def __init__(self, bot):
         self.bot = bot
         self.sent = 0
@@ -15475,7 +15549,7 @@ async def dispatch_cryptomus_delivery(uuid):
     if not job:
         return
     allocation = job["allocation"]
-    bot = CryptomusDeliveryBot(app_instance.bot)
+    bot = DeliverySendTracker(app_instance.bot)
     try:
         await send_allocated_accounts(bot, allocation["user_id"], allocation["product_id"], allocation["accounts"])
     except RetryAfter as exc:
@@ -19663,7 +19737,25 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "seller_api_jero_orders":
-        await send_inline_from_callback(query, render_jero_orders_panel(), seller_api_provider_keyboard())
+        await send_inline_from_callback(query, render_jero_orders_panel(), jero_order_review_keyboard())
+        return
+
+    if data.startswith("jero_audit:"):
+        ext = data.partition(":")[2]
+        record = jero_orders.get(ext)
+        if not is_admin(user_id) or not record or record.get("state") not in {"failed", "refunded"}:
+            return
+        try:
+            client = jero_client(record["provider_id"])
+            result = await asyncio.to_thread(client.lookup_order, ext)
+            reviewed = await asyncio.to_thread(jero_apply_result_sync, ext, result, "historical_audit")
+            message = (f"Order #{record['order_id']} flagged for manual reconciliation."
+                       if reviewed.get("reconciliation_required") else
+                       f"Order #{record['order_id']}: lookup did not establish a conflicting charge or delivery.")
+        except (jero_api.JeroAPIError, BuyerAPIError) as exc:
+            code = getattr(exc, "code", "config")
+            message = f"Order #{record['order_id']}: supplier lookup inconclusive ({escape_html(code)})."
+        await send_inline_from_callback(query, message, jero_order_review_keyboard())
         return
 
     if data == "seller_api_test":

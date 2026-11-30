@@ -162,7 +162,29 @@ class JeroAdapterTests(unittest.TestCase):
         with self.assertRaises(jero_api.JeroAPIError) as ctx:
             client.create_order({"product_id": 1, "quantity": 1, "external_order_id": "X1"})
         self.assertEqual(ctx.exception.code, "insufficient_balance")
-        self.assertTrue(ctx.exception.rejected_order)
+        self.assertFalse(ctx.exception.rejected_order)
+        self.assertTrue(ctx.exception.order_may_exist)
+
+    def test_paid_nested_order_takes_precedence_over_balance_error(self):
+        client, _ = make_client([FakeResponse(200, {
+            "success": False, "error": {"code": "insufficient_balance", "message": "private-value"},
+            "data": {"external_order_id": "X1", "product_id": 18, "total": 1.5,
+                     "result": {"order": {"order_id": "ORD-EXAMPLE", "status": "completed",
+                                          "items": [{"credentials": {"username": "demo-user", "password": "demo-pass"}}]}}},
+        })])
+        result = client.create_order({"product_id": 18, "quantity": 1, "external_order_id": "X1"})
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["external_order_id"], "X1")
+        self.assertEqual(result["delivered"], ["demo-user | demo-pass"])
+        self.assertEqual(result["message"], "")
+
+    def test_lookup_404_preserves_supplier_error_code(self):
+        client, _ = make_client([FakeResponse(404, {
+            "success": False, "error": {"code": "order_not_found"},
+        })])
+        with self.assertRaises(jero_api.JeroAPIError) as ctx:
+            client.lookup_order("X1")
+        self.assertEqual(ctx.exception.code, "order_not_found")
 
     def test_every_documented_error_code_is_recognized(self):
         for code in jero_api.DOCUMENTED_ERROR_CODES:
@@ -585,8 +607,15 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         self.client.create_results.append(jero_api.JeroAPIError("Jero error: insufficient_balance", "insufficient_balance"))
         with patch.object(bot, "ADMIN_IDS", {999}):
             record = await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
-        self.assertEqual(record["state"], "failed")
-        self.assertEqual(bot.user_wallet[self.user_id], 20.0)
+        self.assertEqual(record["state"], "unknown")
+        self.assertEqual(bot.user_wallet[self.user_id], 17.5)
+        self.client.lookup_results.append(jero_api.JeroAPIError("not found", "order_not_found"))
+        await bot.jero_reconcile_one(self.context.bot, record["external_order_id"])
+        self.assertFalse(self.client.resent)
+        self.client.lookup_results.append(completed(["demo|secret"]))
+        await bot.jero_reconcile_one(self.context.bot, record["external_order_id"])
+        self.assertTrue(record["delivery_sent"])
+        self.assertEqual(bot.user_wallet[self.user_id], 17.5)
         texts = " ".join(self.texts())
         self.assertNotIn(bot.t(self.user_id, "wallet_not_enough"), texts)
         self.assertIn("supplier", texts.lower())
@@ -612,7 +641,7 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         self.client.create_results.append(jero_api.JeroAPIError("net", "network", retryable=True, order_may_exist=True))
         record = await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
         ext = record["external_order_id"]
-        self.client.lookup_results.append(jero_api.JeroAPIError("not found", "invalid_request"))
+        self.client.lookup_results.append(jero_api.JeroAPIError("not found", "order_not_found"))
         self.client.create_results.append(completed(["r|s"]))
         record = await bot.jero_reconcile_one(self.context.bot, ext)
         self.assertEqual(record["state"], "completed")
@@ -677,7 +706,7 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
             calls["n"] += 1
             if "k|v" in str(text) and calls.setdefault("failed", 0) == 0:
                 calls["failed"] = 1
-                raise RuntimeError("telegram down")
+                raise bot.RetryAfter(1)
 
         self.context.bot.send_message = flaky
         record = await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
@@ -687,6 +716,37 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         await bot.jero_reconcile_once(self.context.bot)
         self.assertTrue(record["delivery_sent"])
         self.assertEqual(len(self.client.created), 1)
+
+    async def test_ambiguous_delivery_is_not_resent(self):
+        mapping = self.add_jero()
+        draft = await self.confirm(mapping, 1)
+        self.client.create_results.append(completed(["demo|secret"]))
+        delivery = AsyncMock(side_effect=RuntimeError("response lost"))
+        with patch.object(bot, "send_html_lines", delivery):
+            record = await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
+            await bot.jero_reconcile_once(self.context.bot)
+            self.assertFalse(await bot.jero_deliver(self.context.bot, record["external_order_id"]))
+        self.assertEqual(record["delivery_state"], "review")
+        delivery.assert_awaited_once()
+        self.assertEqual(bot.user_wallet[self.user_id], 17.5)
+
+    async def test_historical_refund_conflict_is_flagged_without_side_effects(self):
+        mapping = self.add_jero()
+        draft = await self.confirm(mapping, 1)
+        self.client.create_results.append(jero_api.JeroAPIError("unavailable", "out_of_stock"))
+        record = await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
+        ext = record["external_order_id"]
+        orders_before = copy.deepcopy(bot.all_orders)
+        transactions_before = copy.deepcopy(bot.all_transactions)
+        calls_before = len(self.texts())
+        bot.jero_apply_result_sync(ext, completed(["demo|secret"]), "historical_audit")
+        self.assertTrue(record["reconciliation_required"])
+        self.assertEqual(record["state"], "failed")
+        self.assertFalse(await bot.jero_deliver(self.context.bot, ext))
+        self.assertEqual(bot.all_orders, orders_before)
+        self.assertEqual(bot.all_transactions, transactions_before)
+        self.assertEqual(bot.user_wallet[self.user_id], 20.0)
+        self.assertEqual(len(self.texts()), calls_before)
 
     async def test_restart_recovery_from_snapshot(self):
         mapping = self.add_jero()

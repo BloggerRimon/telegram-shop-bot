@@ -52,6 +52,8 @@ DOCUMENTED_ERROR_CODES = {
     "insufficient_balance",
     "rate_limited",
     "api_paused",
+    "order_not_found",
+    "not_found",
 }
 # Errors after which the supplier did not create an order. Safe to settle the
 # customer side, because the request was rejected as a whole.
@@ -59,7 +61,6 @@ ORDER_REJECTED_CODES = {
     "invalid_request",
     "product_not_found",
     "out_of_stock",
-    "insufficient_balance",
     "unauthorized",
     "api_paused",
     "rate_limited",
@@ -84,7 +85,7 @@ ORDER_STATUS_UNKNOWN = "unknown"
 
 _COMPLETED_WORDS = {"completed", "complete", "success", "succeeded", "delivered", "done", "fulfilled"}
 _PROCESSING_WORDS = {"processing", "pending", "queued", "in_progress", "inprogress", "running", "waiting"}
-_REFUNDED_WORDS = {"refunded", "refund", "cancelled", "canceled", "failed", "failure", "rejected"}
+_REFUNDED_WORDS = {"refunded", "refund"}
 _PARTIAL_WORDS = {"partial", "partially_completed", "partially_refunded", "partial_refund"}
 
 # Documented/obvious delivery fields for object items. Raw dictionaries are
@@ -381,9 +382,9 @@ class JeroClient:
             raise JeroAPIError(
                 "Jero request failed.", "network", retryable=True, order_may_exist=True,
             ) from exc
-        return self._parse_response(response, is_order)
+        return self._parse_response(response, is_order, order_response=action == "order")
 
-    def _parse_response(self, response, is_order: bool):
+    def _parse_response(self, response, is_order: bool, order_response=False):
         status = int(getattr(response, "status_code", 0) or 0)
         headers = getattr(response, "headers", {}) or {}
         retry_after = _parse_retry_after(headers.get("Retry-After") if hasattr(headers, "get") else None)
@@ -425,6 +426,10 @@ class JeroClient:
                 order_may_exist=is_order and (status >= 500 or 200 <= status < 300),
             )
         error = extract_error(payload)
+        if (order_response or is_order) and error is None:
+            error = extract_error(order_fields(payload))
+        if (order_response or is_order) and (error is not None or status >= 400) and has_order_evidence(payload):
+            return payload
         if error is not None or status >= 400:
             code, message = error or ("", "")
             code = code if code in DOCUMENTED_ERROR_CODES else ""
@@ -438,9 +443,11 @@ class JeroClient:
                 else:
                     code = "invalid_request" if status >= 400 else "api_error"
             retryable = code in {"rate_limited", "api_paused", "upstream_unavailable"}
-            may_exist = is_order and code in {"upstream_unavailable", "api_error"}
+            may_exist = is_order and (status >= 500 or code in {
+                "upstream_unavailable", "api_error", "insufficient_balance",
+            })
             text = f"Jero error: {code}"
-            if message:
+            if message and not (order_response or is_order):
                 text += f" — {self.safe(message)}"
             raise JeroAPIError(
                 text, code, retryable=retryable, http_status=status,
@@ -540,6 +547,32 @@ def extract_error(payload):
         return error.strip().lower(), ""
     message = payload.get("message")
     return "", str(message or "").strip()
+
+
+def order_fields(payload):
+    """Follow order envelopes while retaining order fields supplied by their parents."""
+    fields = {}
+    source = payload
+    for _ in range(6):
+        if not isinstance(source, dict):
+            break
+        fields.update(source)
+        nested = next((source[key] for key in ("order", "data", "result")
+                       if isinstance(source.get(key), dict)), None)
+        if nested is None:
+            break
+        source = nested
+    return fields
+
+
+def has_order_evidence(payload):
+    fields = order_fields(payload)
+    status = _status_word(fields.get("status") or fields.get("order_status") or fields.get("state"))
+    charged = to_decimal(fields.get("charged_amount", fields.get("total")))
+    return bool(fields.get("order_id") or (status and fields.get("external_order_id"))
+                or fields.get("items") or (charged is not None and charged > 0) or any(
+        fields.get(key) for key in ("account", "accounts", "credentials", "delivery")
+    ))
 
 
 def _unwrap(payload):
@@ -702,6 +735,12 @@ def normalize_item(item, secrets=()) -> dict:
     value = ""
     for key in _ITEM_DELIVERY_FIELDS:
         candidate = item.get(key)
+        if isinstance(candidate, dict):
+            nested = normalize_item(candidate, secrets)
+            if nested["value"]:
+                value = nested["value"]
+                status = status or nested["status"]
+                break
         if isinstance(candidate, (str, int, float)) and not isinstance(candidate, bool) and str(candidate).strip():
             value = str(candidate).strip()
             break
@@ -710,6 +749,12 @@ def normalize_item(item, secrets=()) -> dict:
         ):
             value = "\n".join(str(entry).strip() for entry in candidate if str(entry).strip())
             break
+    if not value:
+        login = next((item[k].strip() for k in ("email", "username", "login")
+                      if isinstance(item.get(k), str) and item[k].strip()), "")
+        password = item.get("password")
+        if login and isinstance(password, str) and password.strip():
+            value = f"{login} | {password.strip()}"
     message = ""
     for key in _ITEM_MESSAGE_FIELDS:
         candidate = item.get(key)
@@ -734,17 +779,16 @@ def normalize_item(item, secrets=()) -> dict:
 
 def normalize_order(payload, secrets=()) -> dict:
     """Normalise create/lookup responses into one secret-free structure."""
-    error = extract_error(payload)
-    if error is not None:
+    source = order_fields(payload)
+    error = extract_error(payload) or extract_error(source)
+    if error is not None and not has_order_evidence(payload):
         code, message = error
         raise JeroAPIError(
-            f"Jero error: {code or 'api_error'}" + (f" — {redact(message, secrets)}" if message else ""),
+            f"Jero order error: {code if code in DOCUMENTED_ERROR_CODES else 'api_error'}",
             code if code in DOCUMENTED_ERROR_CODES else "api_error",
+            order_may_exist=code == "insufficient_balance",
         )
-    source = _unwrap(payload)
-    if isinstance(source, dict) and isinstance(source.get("order"), dict):
-        source = source["order"]
-    if not isinstance(source, dict):
+    if not source:
         raise JeroAPIError(
             "Jero order response not recognized. Shape: " + str(describe_shape(payload))[:300],
             "order_unrecognized",
@@ -754,8 +798,11 @@ def normalize_order(payload, secrets=()) -> dict:
     order_id = str(order_id).strip() if order_id not in (None, "") else ""
     external_order_id = str(source.get("external_order_id") or "").strip()
     raw_items = source.get("items")
-    if raw_items is None and isinstance(payload, dict):
-        raw_items = payload.get("items")
+    if raw_items is None:
+        raw_items = next((source[key] for key in ("accounts", "account", "credentials", "delivery")
+                          if source.get(key)), None)
+        if raw_items is not None and not isinstance(raw_items, list):
+            raw_items = [raw_items]
     items = [normalize_item(item, secrets) for item in raw_items] if isinstance(raw_items, list) else []
     explicit_status = ""
     for key in ("status", "state", "order_status"):
@@ -767,13 +814,6 @@ def normalize_order(payload, secrets=()) -> dict:
     total = to_decimal(source.get("total"))
     balance = to_decimal(source.get("balance"))
     refund_amount = to_decimal(source.get("refund", source.get("refunded", source.get("refund_amount"))))
-    message = ""
-    for key in ("message", "result", "note", "reason", "error_message"):
-        candidate = source.get(key)
-        if isinstance(candidate, str) and candidate.strip():
-            message = redact(candidate, secrets)[:300]
-            break
-
     item_statuses = {item["status"] for item in items if item["status"]}
     unrecognized_items = [item for item in items if not item["recognized"]]
     delivered = [item for item in items if item["value"] and item["status"] in ("", ORDER_STATUS_COMPLETED)]
@@ -797,6 +837,11 @@ def normalize_order(payload, secrets=()) -> dict:
     if status == ORDER_STATUS_COMPLETED and (unrecognized_items or (items and not delivered)):
         # Completed without a usable delivery is never shown as completed.
         status = ORDER_STATUS_UNKNOWN
+    raw_status = str(source.get("status") or source.get("state") or source.get("order_status") or "").lower()
+    if (status == ORDER_STATUS_REFUNDED and delivered
+            or raw_status in {"failed", "failure", "rejected", "cancelled", "canceled"}):
+        status = ORDER_STATUS_UNKNOWN
+    charged = to_decimal(source.get("charged_amount", source.get("total")))
 
     return {
         "order_id": order_id,
@@ -814,7 +859,10 @@ def normalize_order(payload, secrets=()) -> dict:
         "total": str(total) if total is not None else None,
         "balance": str(balance) if balance is not None else None,
         "refund_amount": str(refund_amount) if refund_amount is not None else None,
-        "message": message,
+        "message": "",
+        "product_id": str(source.get("product_id") or ""),
+        "charge_evidence": status in {ORDER_STATUS_COMPLETED, ORDER_STATUS_PARTIAL, ORDER_STATUS_PROCESSING}
+                           or bool(delivered) or (charged is not None and charged > 0 and status != ORDER_STATUS_REFUNDED),
     }
 
 
