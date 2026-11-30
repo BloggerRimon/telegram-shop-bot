@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
@@ -94,7 +95,7 @@ def shop(pg, monkeypatch):
     return stock
 
 
-def test_concurrent_webhook_verify_and_replays(shop, monkeypatch):
+def test_concurrent_webhook_verify_and_replays(shop, monkeypatch, capsys):
     record, verified = invoice()
     bot.CRYPTOMUS_PAYMENTS[record["uuid"]] = record
     monkeypatch.setattr(bot, "get_cryptomus_status", lambda record: {"result": verified})
@@ -114,7 +115,8 @@ def test_concurrent_webhook_verify_and_replays(shop, monkeypatch):
     sends = bot.app_instance.bot.send_message.await_args_list
     assert len(sends) == 2  # One credential message and one receipt.
     assert sum("test credential one" in call.kwargs["text"] for call in sends) == 1
-    assert bot.alert_cryptomus_review.await_count >= 2
+    bot.alert_cryptomus_review.assert_not_awaited()
+    assert "Cryptomus duplicate verification ignored" in capsys.readouterr().out
     assert len(database.load_state()["PRODUCTS"]["test"]["accounts"]) == 1
 
 
@@ -131,6 +133,119 @@ def test_webhook_paid_flag_cannot_override_server_lookup(shop, monkeypatch):
     bot.alert_cryptomus_review.assert_awaited_once()
 
 
+def test_verify_already_in_progress_is_logged_without_alert(shop, capsys):
+    record, _ = invoice()
+    bot.CRYPTOMUS_PAYMENTS[record["uuid"]] = record
+    bot.user_state[23] = {"verify_in_progress": True}
+    query = SimpleNamespace(answer=AsyncMock())
+    asyncio.run(bot.run_cryptomus_manual_verify(query, 23, payment_id=record["uuid"]))
+    query.answer.assert_awaited_once()
+    bot.alert_cryptomus_review.assert_not_awaited()
+    assert "verification already in progress" in capsys.readouterr().out
+
+
+def test_actionable_failure_uses_same_incident_for_repeated_events(shop, monkeypatch):
+    record, _ = invoice()
+    bot.CRYPTOMUS_PAYMENTS[record["uuid"]] = record
+    query = SimpleNamespace(message=SimpleNamespace(reply_text=AsyncMock()), answer=AsyncMock())
+    monkeypatch.setattr(bot, "get_cryptomus_status", lambda record: {"result": {"payment_status": "wrong_amount"}})
+
+    async def exercise():
+        await bot.handle_cryptomus_webhook(record | {"status": "cancel"})
+        bot.alert_cryptomus_review.assert_not_awaited()
+        await bot.handle_cryptomus_webhook(record | {"status": "wrong_amount"})
+        await bot.run_cryptomus_manual_verify(query, 23, payment_id=record["uuid"])
+
+    asyncio.run(exercise())
+    assert [call.args[0] for call in bot.alert_cryptomus_review.await_args_list] == ["payment_mismatch"] * 2
+    assert not bot.all_orders
+
+
+def test_admin_alerts_deduplicate_across_calls_and_recipients(pg, monkeypatch):
+    record, _ = invoice()
+    uid = record["uuid"]
+    telegram = SimpleNamespace(send_message=AsyncMock())
+    monkeypatch.setattr(bot, "USE_DATABASE", True)
+    monkeypatch.setattr(bot, "db", database)
+    monkeypatch.setattr(bot, "ADMIN_IDS", {81, 82})
+    monkeypatch.setattr(bot, "app_instance", SimpleNamespace(bot=telegram))
+
+    async def exercise():
+        await asyncio.gather(
+            bot.alert_cryptomus_review("delivery_review", "failed delivery", uid),
+            bot.alert_cryptomus_review("delivery_review", "stuck delivery", uid),
+        )
+        await bot.alert_cryptomus_review("fulfillment_conflict", "conflicting claim", uid)
+        await asyncio.gather(bot.process_cryptomus_admin_alerts(), bot.process_cryptomus_admin_alerts())
+
+    asyncio.run(exercise())
+    assert sorted(call.kwargs["chat_id"] for call in telegram.send_message.await_args_list) == [81, 81, 82, 82]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claimed = list(pool.map(lambda _: database.enqueue_cryptomus_admin_alert(
+            uid, "payment_mismatch", 81, "mismatch"), range(2)))
+    assert sorted(claimed) == [False, True]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(lambda _: database.claim_cryptomus_admin_alert(), range(2)))
+    assert sum(claim is not None for claim in claims) == 1
+
+
+def admin_alert_state():
+    with database.get_conn() as conn:
+        return conn.execute("SELECT state, attempts FROM cryptomus_admin_alerts").fetchone()
+
+
+def make_admin_alert_due():
+    with database.get_conn() as conn:
+        conn.execute("UPDATE cryptomus_admin_alerts SET next_attempt_at = NOW()")
+
+
+def test_alert_retries_definite_failures_and_sends_once(shop):
+    uid = invoice()[0]["uuid"]
+    database.enqueue_cryptomus_admin_alert(uid, "delivery_review", 81, "failed delivery")
+    connect_failure = NetworkError("synthetic connection failure")
+    connect_failure.__cause__ = httpx.ConnectTimeout("synthetic timeout")
+    send = bot.app_instance.bot.send_message
+    send.side_effect = [RetryAfter(1), connect_failure, None]
+    for attempt in (1, 2):
+        asyncio.run(bot.process_cryptomus_admin_alerts())
+        assert admin_alert_state() == ("ready", attempt)
+        assert database.claim_cryptomus_admin_alert() is None
+        make_admin_alert_due()
+    asyncio.run(bot.process_cryptomus_admin_alerts())
+    assert admin_alert_state() == ("sent", 3)
+    assert not database.enqueue_cryptomus_admin_alert(uid, "delivery_review", 81, "same incident")
+    asyncio.run(bot.process_cryptomus_admin_alerts())
+    assert send.await_count == 3
+
+
+def test_cutover_gate_releases_with_lock_session(pg):
+    assert not database.bot_cutover_held()
+    with database.get_conn() as conn:
+        conn.execute("SELECT pg_advisory_lock(hashtext('telegram-shop-bot:production-cutover'))")
+        assert database.bot_cutover_held()
+    assert not database.bot_cutover_held()
+
+
+@pytest.mark.parametrize("mode, expected", [("ambiguous", "review"), ("crash", "review"), ("exhausted", "failed")])
+def test_alert_stops_unsafe_or_exhausted_retries(shop, mode, expected):
+    uid = invoice()[0]["uuid"]
+    database.enqueue_cryptomus_admin_alert(uid, "delivery_review", 81, "failed delivery")
+    send = bot.app_instance.bot.send_message
+    if mode == "crash":
+        assert database.claim_cryptomus_admin_alert()
+        make_admin_alert_due()
+    elif mode == "ambiguous":
+        send.side_effect = NetworkError("synthetic ambiguous response")
+    else:
+        send.side_effect = RetryAfter(1)
+        for _ in range(3):
+            asyncio.run(bot.process_cryptomus_admin_alerts())
+            make_admin_alert_due()
+    asyncio.run(bot.process_cryptomus_admin_alerts())
+    assert admin_alert_state() == (expected, 4 if mode == "exhausted" else 1)
+    assert database.claim_cryptomus_admin_alert() is None
+
+
 def test_historical_ledger_blocks_replay_without_processed_marker(shop):
     record, verified = invoice()
     bot.all_transactions.append({
@@ -139,6 +254,21 @@ def test_historical_ledger_blocks_replay_without_processed_marker(shop):
     assert bot.allocate_cryptomus_order(record, verified) == "duplicate"
     assert len(shop) == 2
     assert not bot.all_orders
+
+
+@pytest.mark.parametrize("shared_field", ["uuid", "order_id"])
+def test_cross_order_claim_conflict_alerts_without_delivery(shop, shared_field):
+    first, confirmed = invoice()
+    assert bot.allocate_cryptomus_order(first, confirmed) == "created"
+    conflicting_payment, second_confirmation = invoice()
+    conflicting_payment[shared_field] = first[shared_field]
+    second_confirmation[shared_field] = first[shared_field]
+    outcome = asyncio.run(bot.finalize_cryptomus_record(conflicting_payment, second_confirmation))
+    assert outcome == {"outcome": "conflict"}
+    bot.alert_cryptomus_review.assert_awaited_once()
+    assert bot.alert_cryptomus_review.await_args.args[0] == "fulfillment_conflict"
+    bot.app_instance.bot.send_message.assert_not_awaited()
+    assert len(shop) == len(bot.all_orders) == 1
 
 
 def test_database_uuid_and_binding_unique_under_concurrency(pg):
@@ -191,6 +321,8 @@ def test_ambiguous_send_and_interrupted_send_are_never_replayed(shop):
     asyncio.run(bot.dispatch_cryptomus_delivery(first["uuid"]))
     asyncio.run(bot.dispatch_cryptomus_delivery(first["uuid"]))
     assert send.await_count == 1
+    bot.alert_cryptomus_review.assert_awaited_once()
+    assert bot.alert_cryptomus_review.await_args.args[0] == "delivery_review"
     assert database.claim_cryptomus_delivery(second["uuid"])
     with database.get_conn() as conn:
         conn.execute("UPDATE cryptomus_order_deliveries SET next_attempt_at = NOW()")

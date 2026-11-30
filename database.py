@@ -134,6 +134,19 @@ def init_db():
                     next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS cryptomus_admin_alerts (
+                    payment_uuid UUID NOT NULL,
+                    incident TEXT NOT NULL,
+                    admin_id BIGINT NOT NULL,
+                    reason TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'ready'
+                        CHECK (state IN ('ready', 'sending', 'sent', 'failed', 'review')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (payment_uuid, incident, admin_id)
+                )
+            """)
             # Additive: once-only claims for supplier order transitions.
             cur.execute(
                 """
@@ -195,6 +208,61 @@ def settle_cryptomus_order(payment_uuid, invoice_order_id, order_id, allocation,
         revision = _write_state(cur, state)
     _state_revision = revision
     return "created"
+
+
+def enqueue_cryptomus_admin_alert(payment_uuid, incident, admin_id, reason):
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO cryptomus_admin_alerts (payment_uuid, incident, admin_id, reason)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT DO NOTHING RETURNING 1
+        """, (payment_uuid, incident, admin_id, reason))
+        return cur.fetchone() is not None
+
+
+def claim_cryptomus_admin_alert():
+    with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            WITH due AS (
+                SELECT payment_uuid, incident, admin_id FROM cryptomus_admin_alerts
+                WHERE state = 'ready' AND next_attempt_at <= NOW()
+                ORDER BY next_attempt_at, payment_uuid, incident, admin_id
+                LIMIT 1 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE cryptomus_admin_alerts a SET state = 'sending',
+                attempts = attempts + 1, next_attempt_at = NOW() + INTERVAL '5 minutes'
+            FROM due WHERE (a.payment_uuid, a.incident, a.admin_id) =
+                (due.payment_uuid, due.incident, due.admin_id)
+            RETURNING a.payment_uuid::text, a.incident, a.admin_id, a.reason, a.attempts
+        """)
+        return cur.fetchone()
+
+
+def finish_cryptomus_admin_alert(alert, state, delay=0):
+    with get_conn() as conn:
+        conn.execute("""
+            UPDATE cryptomus_admin_alerts
+            SET state = %s, next_attempt_at = NOW() + %s * INTERVAL '1 second'
+            WHERE (payment_uuid, incident, admin_id) = (%s, %s, %s)
+              AND state = 'sending' AND attempts = %s
+        """, (state, delay, alert["payment_uuid"], alert["incident"], alert["admin_id"], alert["attempts"]))
+
+
+def flag_interrupted_cryptomus_admin_alerts():
+    with get_conn() as conn:
+        return conn.execute("""
+            UPDATE cryptomus_admin_alerts SET state = 'review'
+            WHERE state = 'sending' AND next_attempt_at <= NOW()
+            RETURNING payment_uuid::text, incident
+        """).fetchall()
+
+
+def bot_cutover_held():
+    with get_conn() as conn:
+        acquired, = conn.execute("""
+            SELECT pg_try_advisory_xact_lock_shared(hashtext('telegram-shop-bot:production-cutover'))
+        """).fetchone()
+        return not acquired
 
 
 def ready_cryptomus_deliveries():
