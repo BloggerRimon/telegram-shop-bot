@@ -267,6 +267,8 @@ def test_cross_order_claim_conflict_alerts_without_delivery(shop, shared_field):
     assert outcome == {"outcome": "conflict"}
     bot.alert_cryptomus_review.assert_awaited_once()
     assert bot.alert_cryptomus_review.await_args.args[0] == "fulfillment_conflict"
+    expected = "payment_reuse" if shared_field == "uuid" else None
+    assert bot.alert_cryptomus_review.await_args.kwargs["problem_kind"] == expected
     bot.app_instance.bot.send_message.assert_not_awaited()
     assert len(shop) == len(bot.all_orders) == 1
 
@@ -330,3 +332,107 @@ def test_ambiguous_send_and_interrupted_send_are_never_replayed(shop):
     assert database.flag_interrupted_cryptomus_deliveries() == []
     assert database.ready_cryptomus_deliveries() == []
     assert len(shop) == 0
+
+@pytest.mark.parametrize(("incident", "problem_kind", "paid", "currency", "problem", "difference"), [
+    ("payment_mismatch", "amount", "4.50", "USD", "Underpaid", "$0.50"),
+    ("overpaid", None, "5.25", "USD", "Overpaid", "$0.25"),
+    ("payment_mismatch", "amount", "0.01", "BTC", "Incorrect Payment Amount", None),
+    ("payment_mismatch", "identity_mismatch", "4.50", "USD", "Invoice or Payment Identity Mismatch", None),
+    ("verification_failed", None, None, "USD", "Payment Verification Failed", None),
+    ("payment_failure", None, None, "USD", "Payment Processing Failed", None),
+    ("refund_failure", None, None, "USD", "Refund Failed", None),
+    ("payment_locked", None, None, "USD", "Payment Locked", None),
+    ("inventory_unavailable", None, "5.00", "USD", "Inventory Unavailable", "$0.00"),
+    ("delivery_review", None, None, "USD", "Delivery Requires Review", None),
+    ("fulfillment_conflict", None, "5.00", "USD", "Payment or Order Claim Conflict", "$0.00"),
+    ("fulfillment_conflict", "payment_reuse", "5.00", "USD", "Duplicate Payment", "$0.00"),
+])
+def test_admin_alert_html(monkeypatch, incident, problem_kind, paid, currency, problem, difference):
+    record, result = invoice()
+    record.update(pay_amount="5.00", pay_currency="USD")
+    result.update(payment_amount=paid, payer_currency=currency, txid="private-transaction")
+    if problem_kind == "identity_mismatch":
+        result["order_id"] = "unrelated-order"
+    monkeypatch.setattr(bot, "user_profiles", {
+        23: {"first_name": "<John>", "last_name": "Smith & Co", "username": "john_smith"},
+    })
+    text = bot.render_cryptomus_admin_alert(incident, record, result, problem_kind=problem_kind)
+    assert f"<b>Problem:</b> {problem}" in text
+    assert "&lt;John&gt; Smith &amp; Co" in text
+    assert '<a href="https://t.me/john_smith">@john_smith</a>' in text
+    assert "<code>23</code>" in text
+    assert "<b>Required:</b> $5.00" in text
+    assert (f"<b>Difference:</b> {difference}" in text) if difference else ("Difference:" not in text)
+    assert "<b>Paid:</b> N/A" in text if paid is None or problem_kind == "identity_mismatch" else "<b>Paid:</b> N/A" not in text
+    assert ("Possible payment reuse" in text) == (incident == "fulfillment_conflict" and problem_kind is None)
+    assert ("Yes (used on another order)" in text) == (problem_kind == "payment_reuse")
+    assert record["uuid"] not in text
+    assert "private-transaction" not in text
+
+
+@pytest.mark.parametrize("username", [None, 'bad"><b>inject</b>'])
+def test_admin_alert_missing_or_invalid_username(monkeypatch, username):
+    monkeypatch.setattr(bot, "user_profiles", {23: {"first_name": "John", "username": username}})
+    text = bot.render_cryptomus_admin_alert("verification_failed", {"user_id": "23"})
+    assert "<b>Name:</b> John" in text
+    assert "<b>Username:</b> N/A" in text
+    assert "<b>User ID:</b> <code>23</code>" in text
+    assert "<b>Required:</b> N/A" in text
+    text = bot.render_cryptomus_admin_alert("verification_failed", {})
+    assert "<b>User ID:</b> N/A" in text
+    assert "<b>Name:</b> N/A" in text
+
+
+def test_admin_overpayment_webhook_replay_queues_one_alert(pg, monkeypatch):
+    record, result = invoice()
+    result.update(payment_status="paid_over", payment_amount="8.01")
+    send = AsyncMock()
+    monkeypatch.setattr(bot, "USE_DATABASE", True)
+    monkeypatch.setattr(bot, "ADMIN_IDS", [81])
+    monkeypatch.setattr(bot, "CRYPTOMUS_PAYMENTS", {record["uuid"]: record})
+    monkeypatch.setattr(bot, "CRYPTOMUS_PROCESSED", {record["uuid"]})
+    monkeypatch.setattr(bot, "get_cryptomus_status", lambda _: {"result": result})
+    monkeypatch.setattr(bot, "allocate_cryptomus_order", lambda *_: (
+        "duplicate" if record["uuid"] in bot.CRYPTOMUS_PROCESSED else "created"
+    ))
+    monkeypatch.setattr(bot, "app_instance", SimpleNamespace(bot=SimpleNamespace(send_message=send)))
+
+    async def exercise():
+        await bot.handle_cryptomus_webhook(result)
+        assert database.claim_cryptomus_admin_alert() is None
+        bot.CRYPTOMUS_PROCESSED.clear()
+        await asyncio.gather(bot.handle_cryptomus_webhook(result), bot.handle_cryptomus_webhook(result))
+        await bot.process_cryptomus_admin_alerts()
+
+    asyncio.run(exercise())
+    send.assert_awaited_once()
+    assert send.call_args.kwargs["parse_mode"] == "HTML"
+    assert "<b>Problem:</b> Overpaid" in send.call_args.kwargs["text"]
+    assert "<b>Difference:</b> 0.21 USDT" in send.call_args.kwargs["text"]
+
+
+def test_provider_lookup_failure_queues_review_and_preserves_webhook_failure(pg, monkeypatch):
+    record, result = invoice()
+    send = AsyncMock()
+    monkeypatch.setattr(bot, "CRYPTOMUS_PAYMENTS", {record["uuid"]: record})
+    monkeypatch.setattr(bot, "USE_DATABASE", True)
+    monkeypatch.setattr(bot, "ADMIN_IDS", [81])
+    monkeypatch.setattr(bot, "app_instance", SimpleNamespace(bot=SimpleNamespace(send_message=send)))
+
+    def fail_lookup(_):
+        raise TimeoutError("provider error with private diagnostics")
+
+    monkeypatch.setattr(bot, "get_cryptomus_status", fail_lookup)
+
+    async def exercise():
+        for _ in range(2):
+            with pytest.raises(TimeoutError):
+                await bot.handle_cryptomus_webhook(result)
+        await bot.process_cryptomus_admin_alerts()
+
+    asyncio.run(exercise())
+    send.assert_awaited_once()
+    text = send.call_args.kwargs["text"]
+    assert "<b>Problem:</b> Payment Verification Failed" in text
+    assert "<b>Paid:</b> N/A" in text
+    assert "private diagnostics" not in text

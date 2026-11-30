@@ -226,6 +226,14 @@ def settle_cryptomus_order(payment_uuid, invoice_order_id, order_id, allocation,
     return "created"
 
 
+def cryptomus_payment_claimed_elsewhere(payment_uuid, invoice_order_id):
+    with get_conn() as conn:
+        return conn.execute("""
+            SELECT 1 FROM cryptomus_order_deliveries
+            WHERE payment_uuid = %s AND invoice_order_id <> %s
+        """, (payment_uuid, invoice_order_id)).fetchone() is not None
+
+
 def enqueue_cryptomus_admin_alert(payment_uuid, incident, admin_id, reason):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("""
