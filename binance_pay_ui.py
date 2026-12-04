@@ -3,6 +3,8 @@ import asyncio
 import logging
 import os
 from decimal import Decimal
+from html import escape
+import re
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
@@ -17,6 +19,8 @@ PENDING = "⏳ Binance Pay verification pending. Your wallet has not been credit
 UNAVAILABLE = "Binance Pay deposits are currently unavailable."
 STATUS = {
     "pending": "Pending Admin Review",
+    "checking": "Pending Admin Review · check in progress",
+    "ownership_conflict": "Pending Admin Review · reference mismatch",
     "api_unavailable": "Pending Admin Review · API unavailable",
     "not_found": "Pending Admin Review · order not found",
     "history_incomplete": "Pending Admin Review · history incomplete",
@@ -29,27 +33,76 @@ STATUS = {
 }
 
 
+def receiver_name():
+    name = os.getenv("BINANCE_PAY_RECEIVER_NAME", "").strip()
+    return name if 0 < len(name) <= 64 and name.isprintable() else None
+
+
 def customer_enabled(shop, user_id):
-    return bool(shop.USE_DATABASE and pay.can_lookup() and (
+    return bool(shop.USE_DATABASE and pay.receiver_uid() and receiver_name() and (
         os.getenv("BINANCE_PAY_ACCEPT_DEPOSITS") == "1"
         or os.getenv("BINANCE_PAY_PILOT_TELEGRAM_ID") == str(user_id)
     ))
 
 
-def deposit_keyboard(intent, submitting=False):
-    rows = []
-    if not submitting:
-        rows = [
-            [InlineKeyboardButton("📋 Copy Binance UID", api_kwargs={"copy_text": {"text": intent["receiver_uid"]}})],
-            [InlineKeyboardButton("📋 Copy Payment Note", api_kwargs={"copy_text": {"text": intent["note"]}})],
-            [InlineKeyboardButton("🔎 Submit Order ID", callback_data=f"bpay:submit:{intent['id']}")],
-        ]
-    rows += [
-        [InlineKeyboardButton("📜 Binance Pay History", callback_data="bpay:history")],
-        [InlineKeyboardButton("⬅️ Back", callback_data="user_dashboard_topup"),
-         InlineKeyboardButton("🏠 Main Menu", callback_data="user_back_to_dashboard")],
+def deposit_keyboard(intent=None, submitting=False):
+    buttons = []
+    if intent and not submitting:
+        buttons.append(InlineKeyboardButton(
+            "📋 Copy Binance UID", api_kwargs={"copy_text": {"text": intent["receiver_uid"]}},
+        ))
+    buttons.append(InlineKeyboardButton("❌ Cancel", callback_data="bpay:cancel"))
+    return InlineKeyboardMarkup([buttons])
+
+
+def render_deposit(intent, name, accepting_payments):
+    header = ("💛 <b>USDT Deposit via Binance Pay</b>\n\n"
+              f"👤 <b>Binance Name:</b> {escape(name)}\n\n"
+              f"🆔 <b>Binance UID:</b>\n<code>{intent['receiver_uid']}</code>\n\n")
+    if not accepting_payments:
+        return header + "New payments are paused. Already paid? Reply with your 18-digit Order ID for admin review."
+    return (header + "Please send USDT to our Binance UID.\n"
+            f"Add this payment reference in Binance: <code>{intent['note']}</code>\n\n"
+            "📌 <b>Note:</b> After payment, reply with your Binance Pay Order ID / TxID to verify.\n"
+            "<i>It is an 18-digit number shown in Binance Pay History.</i>\n\n"
+            "⚠️ <b>Important:</b> Send only USDT. Each Order ID can be used only once.")
+
+
+def admin_buttons(user_id, claim_id):
+    return [
+        [InlineKeyboardButton("👤 Customer Profile", callback_data=f"profile:{user_id}"),
+         InlineKeyboardButton("📜 Deposit History", callback_data=f"bpay:adminhistory:{user_id}")],
+        [InlineKeyboardButton("🔎 Review Claim", callback_data=f"bpay:retry:{claim_id}")],
     ]
-    return InlineKeyboardMarkup(rows)
+
+
+def admin_notice(shop, row, balances=None):
+    uid = row["user_id"]
+    profile = shop.user_profiles.get(uid, {})
+    name = " ".join(str(profile.get(key) or "") for key in ("first_name", "last_name")).strip()
+    username = profile.get("username") or "Unavailable"
+    heading = "✅ Binance Pay deposit confirmed" if balances else "⏳ Binance Pay · Pending Admin Review"
+    proof = ("Completed: admin checked Binance receipt" if row.get("reviewed_by") else
+             "Completed: API status" if row.get("payment_final") else "API completion unconfirmed")
+    ownership = ("Verified by admin against receipt reference" if row.get("reviewed_by") else
+                 "API reference matched" if row["status"] == "ownership_verified" else "Unverified")
+    amount = f"{row['amount']:f} USDT" if row.get("amount") is not None else "Unverified"
+    text = (f"{heading}\n\nCustomer: {name or 'Unnamed'} ({uid})\nUsername: {username}\n"
+            f"Order ID: {row['order_id']}\nTransaction ID: {row.get('transaction_id') or 'Unverified'}\n"
+            f"Amount: {amount}\nReceiver UID: {row['receiver_uid']}\n"
+            f"Payer UID: {row.get('payer_uid') or 'Unverified'}\n"
+            f"Payment: {proof}\nOwnership: {ownership}")
+    if balances:
+        before, after = balances
+        text += f"\nPrevious balance: {before:.2f}\nNew balance: {after:.2f}"
+    return {"text": text, "buttons": [[b.to_dict() for b in line] for line in admin_buttons(uid, row["id"])]}
+
+
+def success_notice(row, before, after):
+    return {"text": ("✅ <b>Binance Pay Deposit Confirmed</b>\n\n"
+                     f"💰 Credited: {row['amount']:.2f} USDT\n💵 Previous Balance: {before:.2f}\n"
+                     f"💚 New Balance: {after:.2f}\n🧾 Order ID: {row['order_id']}\n\n"
+                     "Thank you for choosing Supreme Leader Shop! 👑"), "parse_mode": "HTML"}
 
 
 def describe(row, admin=False):
@@ -72,6 +125,9 @@ def describe(row, admin=False):
 async def review_panel(message, rows):
     buttons = [[InlineKeyboardButton(f"Recheck #{row['id']}", callback_data=f"bpay:retry:{row['id']}")]
                for row in rows if not row.get("already_credited")]
+    buttons.extend([InlineKeyboardButton(f"Approve #{row['id']}", callback_data=f"bpay:approve:{row['id']}")]
+                   for row in rows if not row.get("already_credited")
+                   and row["status"] in {"ownership_verified", "ownership_pending"})
     buttons.append([InlineKeyboardButton("🔎 Search Order ID", callback_data="bpay:search")])
     buttons.append([InlineKeyboardButton("⬅️ Back", callback_data="deposits_back")])
     await message.reply_text(
@@ -80,11 +136,15 @@ async def review_panel(message, rows):
     )
 
 
-def credit_if_active(shop, intent):
-    if os.getenv("BINANCE_PAY_AUTO_CREDIT") != "1":
+def credit_if_active(shop, intent, *, reviewer=None, observed_note=None):
+    if reviewer is None and os.getenv("BINANCE_PAY_AUTO_CREDIT") != "1":
         return None
-    if (intent["receiver_uid"] != pay.receiver_uid() or intent["status"] != "ownership_verified"
-            or not intent["payment_final"]):
+    if intent["receiver_uid"] != pay.receiver_uid() or intent["status"] not in {"ownership_verified", "ownership_pending"}:
+        return None
+    if reviewer is None and (intent["status"] != "ownership_verified" or not intent["payment_final"]):
+        return None
+    if reviewer is not None and (not shop.is_admin(reviewer) or reviewer == intent["user_id"]
+                                 or not observed_note or not pay.hmac.compare_digest(observed_note, intent["note"])):
         return None
     amount = intent["amount"]
     if amount <= 0 or amount != amount.quantize(Decimal("0.01")):
@@ -105,7 +165,13 @@ def credit_if_active(shop, intent):
         })
         committed = False
         try:
-            committed = store.commit_credit(intent, tx["id"], shop._json_safe(shop.build_state_snapshot()))
+            notices = [(user_id, success_notice(intent, before, after))]
+            details = admin_notice(shop, dict(intent, reviewed_by=reviewer), (before, after))
+            notices.extend((admin_id, details) for admin_id in shop.ADMIN_IDS)
+            committed = store.commit_credit(
+                intent, tx["id"], shop._json_safe(shop.build_state_snapshot()), reviewer=reviewer,
+                observed_note=observed_note, notifications=notices,
+            )
         finally:
             if not committed:
                 if original is None:
@@ -116,14 +182,28 @@ def credit_if_active(shop, intent):
         return (before, after) if committed else None
 
 
-async def notify(bot, user_id, text):
-    try:
-        await bot.send_message(chat_id=user_id, text=text)
-    except TelegramError as exc:
-        LOG.warning("Binance Pay notification failed: %s", type(exc).__name__)
+async def notification_job(context):
+    for _ in range(10):
+        notice = await asyncio.to_thread(store.take_notification)
+        if notice is None:
+            return
+        payload = dict(notice["payload"])
+        buttons = payload.pop("buttons", None)
+        if buttons:
+            payload["reply_markup"] = InlineKeyboardMarkup([
+                [InlineKeyboardButton(**button) for button in line] for line in buttons
+            ])
+        delivered = False
+        try:
+            await context.bot.send_message(chat_id=notice["recipient"], **payload)
+            delivered = True
+        except TelegramError as exc:
+            LOG.warning("Binance Pay notice needs review: %s", type(exc).__name__)
+        finally:
+            await asyncio.to_thread(store.mark_notification, notice, delivered)
 
 
-async def check_claim(shop, bot, claim):
+async def check_claim(shop, claim):
     intent = await asyncio.to_thread(store.begin_check, claim["id"])
     if not intent:
         return None
@@ -132,31 +212,16 @@ async def check_claim(shop, bot, claim):
     else:
         result = await asyncio.to_thread(
             pay.lookup, intent["order_id"], intent["receiver_uid"], intent["note"],
-            int(intent["created_at"].timestamp()) * 1000 + intent["created_at"].microsecond // 1000 + 1,
+            int(intent["created_at"].timestamp()) * 1000 + (intent["created_at"].microsecond + 999) // 1000,
             int(intent["expires_at"].timestamp()) * 1000 + intent["expires_at"].microsecond // 1000,
         )
-    saved = await asyncio.to_thread(store.finish_check, intent, result)
-    if not saved:
-        return None
-    balances = credit_if_active(shop, saved)
-    if balances:
-        before, after = balances
+    evidence = dict(intent, status=result.status, transaction_id=result.transaction_id,
+                    amount=result.amount, payer_uid=result.payer_uid, payment_final=result.payment_final)
+    notice = admin_notice(shop, evidence)
+    saved = await asyncio.to_thread(store.finish_check, intent, result,
+                                    [(admin_id, notice) for admin_id in shop.ADMIN_IDS])
+    if saved and credit_if_active(shop, saved):
         saved["status"] = "credited"
-        summary = (f"Amount credited: {saved['amount']:f} USDT\n"
-                   f"Order ID: {saved['order_id']}\nTransaction ID: {saved['transaction_id']}\n"
-                   f"Previous balance: {before:.2f}\nNew balance: {after:.2f}")
-        await notify(bot, saved["user_id"], f"✅ Binance Pay deposit successful\n\n{summary}")
-        profile = shop.user_profiles.get(saved["user_id"], {})
-        name = " ".join(str(profile.get(key) or "") for key in ("first_name", "last_name")).strip()
-        username = profile.get("username") or "Unavailable"
-        verified_at = saved["checked_at"].isoformat(timespec="seconds")
-        for admin_id in shop.ADMIN_IDS:
-            await notify(bot, admin_id, f"✅ Binance Pay payment verified\n"
-                         f"Customer: {name or 'Unnamed'} ({saved['user_id']})\n"
-                         f"Username: {username}\n{summary}\nVerified at: {verified_at}")
-    elif intent["status"] == "pending" and saved["status"] != "used":
-        for admin_id in shop.ADMIN_IDS:
-            await notify(bot, admin_id, "⏳ Binance Pay verification pending\n\n" + describe(saved, admin=True))
     return saved
 
 
@@ -167,7 +232,12 @@ async def callback(shop, update, context, data):
     if getattr(message, "chat_id", None) != user_id:
         await message.reply_text("Open Binance Pay in a private chat with the bot.")
         return
-    if data in {"bpay:admin", "bpay:search"} or data.startswith("bpay:retry:"):
+    if data == "bpay:cancel":
+        if shop.user_state.get(user_id, {}).get("step") == "binance_order":
+            shop.user_state[user_id] = {"step": "deposit_amount"}
+        await message.reply_text("Binance Pay request closed.", reply_markup=shop.deposit_amount_keyboard(user_id=user_id))
+        return
+    if data in {"bpay:admin", "bpay:search"} or data.startswith(("bpay:retry:", "bpay:approve:", "bpay:adminhistory:")):
         if not shop.is_admin(user_id) or not shop.USE_DATABASE:
             return
         if data == "bpay:search":
@@ -180,9 +250,24 @@ async def callback(shop, update, context, data):
             if not suffix.isascii() or not suffix.isdecimal() or len(suffix) > 18:
                 return
             claim_id = int(suffix)
+            if data.startswith("bpay:adminhistory:"):
+                await review_panel(message, await asyncio.to_thread(store.history, user_id=claim_id))
+                return
             rows = await asyncio.to_thread(store.history, intent_id=claim_id)
+            if data.startswith("bpay:approve:"):
+                if not rows or rows[0]["already_credited"] or rows[0]["status"] not in {"ownership_verified", "ownership_pending"}:
+                    await message.reply_text("This claim needs a successful API recheck before approval.")
+                    return
+                shop.user_state[user_id] = {"step": "binance_admin_approve", "intent_id": claim_id}
+                await message.reply_text(
+                    f"Open Binance Pay History for Order ID {rows[0]['order_id']}. Confirm it is completed "
+                    "and matches the amount, currency and payer in this claim. Reply with the exact SL- reference "
+                    "visible on Binance's receipt. Your reply approves the wallet credit. "
+                    "Do not use a customer-supplied reference or screenshot."
+                )
+                return
             if rows and not rows[0]["already_credited"]:
-                await check_claim(shop, context.bot, rows[0])
+                await check_claim(shop, rows[0])
                 rows = await asyncio.to_thread(store.history, intent_id=claim_id)
             await review_panel(message, rows)
         return
@@ -196,29 +281,37 @@ async def callback(shop, update, context, data):
     if not await shop.ensure_channel_access(update, context):
         return
     intent = await asyncio.to_thread(store.open_intent, user_id, pay.receiver_uid())
-    if data.startswith("bpay:submit:"):
-        if data != f"bpay:submit:{intent['id']}":
-            await message.reply_text("This deposit request expired. Open Binance Pay again.")
-            return
-        shop.user_state[user_id] = {"step": "binance_order", "intent_id": intent["id"]}
-        await message.reply_text("Send the 18-digit Binance Pay Order ID from your receipt.",
-                                 reply_markup=deposit_keyboard(intent, submitting=True))
+    if data.startswith("bpay:submit:") and data != f"bpay:submit:{intent['id']}":
+        await message.reply_text("This deposit request expired. Open Binance Pay again.")
         return
-    shop.user_state[user_id] = {"step": "binance_pay"}
-    await message.reply_text(
-        f"💛 Binance Pay · USDT\n\nBinance UID: {intent['receiver_uid']}\n"
-        f"Payment note: {intent['note']}\n\n"
-        "Send USDT using Binance Pay. Include the exact payment note shown above, "
-        "then submit the Order ID from your receipt. Use this request within one hour. "
-        "Payments may require admin review.",
-        reply_markup=deposit_keyboard(intent),
+    shop.user_state[user_id] = {"step": "binance_order", "intent_id": intent["id"]}
+    prompt = await message.reply_text(
+        render_deposit(intent, receiver_name(), pay.can_lookup()), parse_mode="HTML",
+        reply_markup=deposit_keyboard(intent if pay.can_lookup() else None),
     )
+    await asyncio.to_thread(store.remember_prompt, user_id, prompt.message_id, intent["id"])
 
 
 async def text_step(shop, update, context, state, text):
     user_id = update.effective_user.id
     message = update.message
     if getattr(message, "chat_id", None) != user_id:
+        return
+    if state["step"] == "binance_admin_approve":
+        if not shop.is_admin(user_id) or not shop.USE_DATABASE:
+            return
+        if not re.fullmatch(r"SL-[a-f0-9]{32}", text):
+            await message.reply_text("Enter the exact SL- reference from the completed Binance receipt.")
+            return
+        rows = await asyncio.to_thread(store.history, intent_id=state["intent_id"])
+        if rows and rows[0]["already_credited"]:
+            await message.reply_text(USED)
+            return
+        if rows and credit_if_active(shop, rows[0], reviewer=user_id, observed_note=text):
+            shop.user_state[user_id] = {"step": "deposits_admin"}
+            await message.reply_text("✅ Binance Pay deposit credited.")
+        else:
+            await message.reply_text("No credit applied. Check the official receipt and recheck the claim if needed.")
         return
     if not pay.ORDER_ID.fullmatch(text):
         await message.reply_text("Enter exactly 18 digits from the Binance Pay Order ID.")
@@ -239,6 +332,14 @@ async def text_step(shop, update, context, state, text):
                                  "If you already paid, contact support with the Order ID.")
         return
     await message.reply_text(PENDING)
-    checked = await check_claim(shop, context.bot, claim)
+    checked = await check_claim(shop, claim)
     if checked and checked["status"] == "used":
         await message.reply_text(USED)
+
+
+async def replied_intent(shop, message, user_id):
+    reply = message.reply_to_message
+    if (not shop.USE_DATABASE or message.chat_id != user_id
+            or not (reply.text or "").startswith("💛 USDT Deposit via Binance Pay")):
+        return None
+    return await asyncio.to_thread(store.prompt_intent, user_id, reply.message_id)

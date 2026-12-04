@@ -90,6 +90,8 @@ def validate_history(payload, order, receiver, note, created_ms, expires_ms, now
         and hmac.compare_digest(returned_note, note)
         and created_ms <= paid_ms <= expires_ms
     )
+    if isinstance(returned_note, str) and returned_note.strip() and not ownership:
+        return Verification("ownership_conflict", payment_id, amount, payer_uid, paid_ms)
     status = "ownership_verified" if ownership else "ownership_pending"
     return Verification(status, payment_id, amount, payer_uid, paid_ms, ownership, row.get("status") in final_states)
 

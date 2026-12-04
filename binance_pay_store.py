@@ -3,6 +3,7 @@ import secrets
 from contextlib import contextmanager
 
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 import database
 
@@ -38,6 +39,26 @@ def init_schema(cur):
             intent_id BIGINT NOT NULL UNIQUE REFERENCES binance_pay_intents(id),
             ledger_id BIGINT NOT NULL UNIQUE,
             credited_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    """)
+
+    cur.execute("ALTER TABLE binance_pay_intents ADD COLUMN IF NOT EXISTS reviewed_by BIGINT")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS binance_pay_prompts (
+            user_id BIGINT NOT NULL,
+            message_id BIGINT NOT NULL,
+            intent_id BIGINT NOT NULL REFERENCES binance_pay_intents(id),
+            PRIMARY KEY (user_id, message_id)
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS binance_pay_notifications (
+            intent_id BIGINT NOT NULL REFERENCES binance_pay_intents(id),
+            kind TEXT NOT NULL,
+            recipient BIGINT NOT NULL,
+            payload JSONB NOT NULL,
+            state TEXT NOT NULL DEFAULT 'ready',
+            PRIMARY KEY (intent_id, kind, recipient)
         )
     """)
 
@@ -77,7 +98,7 @@ def submit(intent_id, user_id, order_id):
             return "existing", prior
         cur.execute("""
             UPDATE binance_pay_intents SET order_id = %s, status = 'pending'
-            WHERE id = %s AND user_id = %s AND order_id IS NULL AND expires_at > NOW()
+            WHERE id = %s AND user_id = %s AND order_id IS NULL
             RETURNING *
         """, (order_id, intent_id, user_id))
         row = cur.fetchone()
@@ -88,7 +109,7 @@ def begin_check(intent_id):
     token = secrets.token_hex(16)
     with cursor() as cur:
         cur.execute("""
-            UPDATE binance_pay_intents SET checked_at = NOW(), check_token = %s
+            UPDATE binance_pay_intents SET checked_at = NOW(), check_token = %s, status = 'checking'
             WHERE id = %s AND order_id IS NOT NULL AND status <> 'credited'
             AND (checked_at IS NULL OR checked_at <= NOW() - INTERVAL '60 seconds')
             RETURNING *
@@ -96,7 +117,7 @@ def begin_check(intent_id):
         return cur.fetchone()
 
 
-def finish_check(intent, result):
+def finish_check(intent, result, pending_notifications=()):
     with cursor() as cur:
         status = result.status
         if result.transaction_id:
@@ -114,7 +135,10 @@ def finish_check(intent, result):
             WHERE id = %s AND check_token = %s AND status <> 'credited' RETURNING *
         """, (status, result.payment_final, result.transaction_id, result.amount, result.payer_uid, result.transaction_time,
               intent["id"], intent["check_token"]))
-        return cur.fetchone()
+        row = cur.fetchone()
+        if row and status != "used":
+            enqueue(cur, intent["id"], "pending", pending_notifications)
+        return row
 
 
 def history(user_id=None, order_id=None, intent_id=None):
@@ -131,16 +155,24 @@ def history(user_id=None, order_id=None, intent_id=None):
         return cur.fetchall()
 
 
-def commit_credit(intent, ledger_id, snapshot):
+def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=None, notifications=()):
     """Claim both IDs in the same transaction as the authoritative wallet state."""
     with database.get_conn() as conn, conn.cursor() as cur:
         cur.execute("""
-            UPDATE binance_pay_intents SET status = 'credited'
-            WHERE id = %s AND check_token = %s AND status = 'ownership_verified' AND payment_final
+            UPDATE binance_pay_intents SET status = 'credited', reviewed_by = %s
+            WHERE id = %s AND check_token = %s
+                AND status IN ('ownership_verified', 'ownership_pending')
+                AND (
+                    (%s::bigint IS NULL AND status = 'ownership_verified' AND payment_final)
+                    OR (%s::bigint IS NOT NULL AND note = %s
+                        AND checked_at >= NOW() - INTERVAL '15 minutes'
+                        AND transaction_time >= CEIL(EXTRACT(EPOCH FROM created_at) * 1000)
+                        AND transaction_time <= FLOOR(EXTRACT(EPOCH FROM expires_at) * 1000))
+                )
                 AND receiver_uid = %s AND order_id = %s AND transaction_id = %s AND amount = %s
             RETURNING id
-        """, (intent["id"], intent["check_token"], intent["receiver_uid"], intent["order_id"],
-              intent["transaction_id"], intent["amount"]))
+        """, (reviewer, intent["id"], intent["check_token"], reviewer, reviewer, observed_note,
+              intent["receiver_uid"], intent["order_id"], intent["transaction_id"], intent["amount"]))
         if cur.fetchone() is None:
             return False
         cur.execute("""
@@ -151,5 +183,57 @@ def commit_credit(intent, ledger_id, snapshot):
             conn.rollback()
             return False
         revision = database._write_state(cur, snapshot)
+        cur.execute("UPDATE binance_pay_notifications SET state = 'superseded' "
+                    "WHERE intent_id = %s AND kind = 'pending' AND state = 'ready'", (intent["id"],))
+        enqueue(cur, intent["id"], "credited", notifications)
     database._state_revision = revision
     return True
+
+
+def enqueue(cur, intent_id, kind, notifications):
+    for recipient, payload in notifications:
+        cur.execute("""
+            INSERT INTO binance_pay_notifications (intent_id, kind, recipient, payload)
+            VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING
+        """, (intent_id, kind, recipient, Jsonb(payload)))
+
+
+def take_notification():
+    # Telegram does not accept an idempotency key. An interrupted or ambiguous
+    # send is kept for review instead of replaying a possible success message.
+    with cursor() as cur:
+        cur.execute("""
+            WITH next_notice AS (
+                SELECT intent_id, kind, recipient FROM binance_pay_notifications
+                WHERE state = 'ready' ORDER BY intent_id, kind DESC, recipient
+                LIMIT 1 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE binance_pay_notifications n SET state = 'sending'
+            FROM next_notice q WHERE (n.intent_id, n.kind, n.recipient) =
+                (q.intent_id, q.kind, q.recipient) RETURNING n.*
+        """)
+        return cur.fetchone()
+
+
+def mark_notification(notice, delivered):
+    with cursor() as cur:
+        cur.execute("""
+            UPDATE binance_pay_notifications SET state = %s
+            WHERE intent_id = %s AND kind = %s AND recipient = %s AND state = 'sending'
+        """, ("sent" if delivered else "review", notice["intent_id"], notice["kind"], notice["recipient"]))
+
+
+def remember_prompt(user_id, message_id, intent_id):
+    with cursor() as cur:
+        cur.execute("""
+            INSERT INTO binance_pay_prompts (user_id, message_id, intent_id)
+            VALUES (%s, %s, %s) ON CONFLICT DO NOTHING
+        """, (user_id, message_id, intent_id))
+
+
+def prompt_intent(user_id, message_id):
+    with cursor() as cur:
+        cur.execute("SELECT intent_id FROM binance_pay_prompts WHERE user_id = %s AND message_id = %s",
+                    (user_id, message_id))
+        row = cur.fetchone()
+        return row["intent_id"] if row else None

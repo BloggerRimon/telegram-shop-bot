@@ -8893,7 +8893,8 @@ def deposit_amount_keyboard(back_callback: str = "user_back_to_dashboard", style
         )],
     ]
     if USE_DATABASE and binance_pay.receiver_uid():
-        rows.insert(0, [InlineKeyboardButton("💛 Binance Pay · USDT", callback_data="bpay:open")])
+        rows.insert(0, [InlineKeyboardButton("💛 Binance Pay · USDT", callback_data="bpay:open"),
+                        InlineKeyboardButton("📜 Binance Pay History", callback_data="bpay:history")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -17616,7 +17617,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     step = state.get("step", "main")
     message_chat_id = getattr(getattr(update, "effective_chat", None), "id", getattr(update.message, "chat_id", None))
 
-    if step in {"binance_order", "binance_admin_search"} and text != "Menu":
+    if binance_pay.ORDER_ID.fullmatch(text) and getattr(update.message, "reply_to_message", None):
+        try:
+            reply_intent = await binance_pay_ui.replied_intent(sys.modules[__name__], update.message, user_id)
+        except Exception as exc:
+            print(f"[binance pay] reply lookup failed: {type(exc).__name__}")
+            await update.message.reply_text("Binance Pay could not check this reply. Please try again later.")
+            return
+        if reply_intent is not None:
+            step = "binance_order"
+            state = {"step": step, "intent_id": reply_intent}
+
+    if step in {"binance_order", "binance_admin_search", "binance_admin_approve"} and text != "Menu":
         try:
             await binance_pay_ui.text_step(sys.modules[__name__], update, context, state, text)
         except Exception as exc:
@@ -23466,6 +23478,9 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document_persistent))
     app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.ANIMATION, handle_dashboard_emoji_media_persistent))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_persistent))
+
+    if USE_DATABASE and app.job_queue is not None:
+        app.job_queue.run_repeating(binance_pay_ui.notification_job, interval=15, first=15)
 
     # Old custom blockchain scanner disabled. NOWPayments webhook is the main verifier.
     # app.job_queue.run_repeating(background_job, interval=60, first=30)

@@ -1,13 +1,39 @@
 # Personal Binance Pay rollout
 
-Set `BINANCE_PAY_RECEIVER_UID` to the verified account UID in the existing Railway production service. The manual purchase instructions and the deposit interface read the same variable. An absent or invalid UID suppresses payment instructions for Binance. Set the variable and verify the production revision before exposing a payment screen.
+The existing Railway production service uses `BINANCE_PAY_RECEIVER_UID` and
+`BINANCE_PAY_RECEIVER_NAME` for the verified recipient. Manual purchase
+instructions read the same UID. The Binance Pay screen starts a private,
+one-hour intent and asks the payer to put its random SL- reference in the
+Binance payment note. The customer can reply with the 18-digit receipt Order ID.
 
-## Read-only credentials and pilot
+## Production configuration
 
-- After approval, use a fresh Binance HMAC API key with Enable Reading only. Store the key and secret as `BINANCE_PAY_API_KEY` and `BINANCE_PAY_API_SECRET` in Railway variables. Scope the key to the service's trusted egress IP if available. Keep the temporary investigation key out of Railway.
-- Set `BINANCE_PAY_PILOT_TELEGRAM_ID` to the pilot customer's Telegram ID. Leave `BINANCE_PAY_ACCEPT_DEPOSITS` and `BINANCE_PAY_AUTO_CREDIT` unset. Only that customer can open a deposit intent. The wallet cannot be credited during the pilot.
-- In the pilot's private chat, open Wallet → Top Up → Binance Pay. Copy the displayed UID and the complete, unique payment note. After payment approval, the pilot pays 1.00 USDT from a separate Binance account and enters that note in Binance Pay before confirming. Submit the payer receipt's Order ID. Do not send another payment if the first remains pending.
-- In the existing admin Deposits menu, open Binance Pay Reviews and search the submitted Order ID. Compare the receipt, authenticated receiver, sender UID, amount, timestamp and exact note. The claim should be recorded without a balance change. A second account's claim with a different intent note must remain unverified. Recheck runs the same lookup and does not bypass verification.
-- Keep live credits disabled until the note round-trip is proven, Binance provides reliable completion evidence for the personal transfer, and activation is explicitly approved. The observed response had no explicit per-payment status, so the implementation preserves review-only behavior even when the ownership note matches. Public review intake is separately controlled with `BINANCE_PAY_ACCEPT_DEPOSITS`; enable it only once operations can handle pending payments.
+- Store a fresh Binance HMAC API key with Enable Reading only as sealed
+  `BINANCE_PAY_API_KEY` and `BINANCE_PAY_API_SECRET` variables. Use a trusted
+  egress IP if available and never grant trading, transfers or withdrawals.
+- `BINANCE_PAY_ACCEPT_DEPOSITS=1` enables customer intake. If credentials are
+  missing, the screen accepts previously paid Order IDs while pausing payment
+  instructions. `BINANCE_PAY_PILOT_TELEGRAM_ID` can restrict a pilot when
+  public intake is off.
+- Keep `BINANCE_PAY_AUTO_CREDIT=0` until live testing establishes that the note
+  survives in authenticated API results, the provider confirms completion, and
+  activation is explicitly approved.
 
-Orders and canonical transaction IDs are independent unique credit keys. Both claims, the completed deposit history entry, and the authoritative wallet snapshot are committed in one PostgreSQL transaction. A stale snapshot aborts the claim. Pending claims made by different customers do not reserve either key. Eight-decimal provider amounts are retained exactly. Amounts that cannot be represented in the existing two-decimal wallet stay pending.
+## Admin review
+
+Open Deposits → Binance Pay Reviews. Recheck the submitted Order ID if the API
+lookup is missing, stale or temporarily unavailable. Compare the fresh API
+match against the completed incoming record in the receiving Binance account.
+Confirm the same Order ID, receiver, amount, currency, timestamp and payer. On
+Approve, enter the full SL- reference observed on the official completed
+receipt. That entry attests to completion and confirms the reference belongs
+to the bot's original deposit intent. Customer-supplied evidence is
+insufficient. The admin cannot approve their own claim. An API record with
+a conflicting note, wrong receiver, wrong asset or an explicit nonfinal
+status cannot be credited through this flow.
+
+Both identifiers, the wallet change, the deposit ledger and the success
+notification records commit together. An interrupted or ambiguous Telegram send
+is retained for review without automatic replay because Telegram supplies no
+idempotency key. Eight-decimal provider amounts are stored exactly. Payments
+requiring more precision than the existing two-decimal wallet stay in review.

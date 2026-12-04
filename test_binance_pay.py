@@ -49,9 +49,9 @@ def test_exact_large_order_id_and_amount():
     ({"status": "PENDING"}, "payment_inconclusive"),
     ({"status": {}}, "payment_inconclusive"),
     ({"payerInfo": {}}, "payment_inconclusive"),
-    ({"note": "copied receipt order"}, "ownership_pending"),
-    ({"note": "é"}, "ownership_pending"),
-    ({"transactionTime": 999}, "ownership_pending"),
+    ({"note": "copied receipt order"}, "ownership_conflict"),
+    ({"note": "é"}, "ownership_conflict"),
+    ({"transactionTime": 999}, "ownership_conflict"),
 ])
 def test_verification_fails_closed(changes, status):
     payload = history()
@@ -175,3 +175,54 @@ def test_unavailable_deposit_does_not_show_income_route(monkeypatch):
     args, kwargs = message.reply_text.await_args
     assert args == (ui.UNAVAILABLE,)
     assert RECEIVER not in str(kwargs["reply_markup"].to_dict())
+
+
+def test_admin_approval_uses_official_note_and_queues_success_once(pg, monkeypatch):
+    from threading import RLock
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_UID", RECEIVER)
+    monkeypatch.setenv("BINANCE_PAY_AUTO_CREDIT", "0")
+    wallet = {123: 4.00}
+    shop = SimpleNamespace(
+        ADMIN_IDS={42}, user_profiles={123: {"first_name": "Test", "username": "sample"}},
+        is_admin=lambda user_id: user_id == 42, topup_credit_lock=RLock(),
+        wallet_balance_usd=lambda user_id: Decimal(str(wallet[user_id])),
+        user_wallet=wallet, _json_safe=lambda state: state, build_state_snapshot=lambda: {"wallet": wallet},
+        add_transaction_record=Mock(return_value={"id": 61234}), discard_wallet_records=Mock(),
+    )
+    initial = store.open_intent(123, RECEIVER)
+    assert store.submit(initial["id"], 123, ORDER)[0] == "submitted"
+    store.remember_prompt(123, 55, initial["id"])
+    assert store.prompt_intent(123, 55) == initial["id"]
+    assert store.prompt_intent(42, 55) is None
+    check = store.begin_check(initial["id"])
+    observed = pay.Verification("ownership_pending", TX, Decimal("1.25"), "123456788",
+                                int(check["created_at"].timestamp() * 1000) + 1)
+    row = store.finish_check(check, observed, [(42, {"text": "Pending"})])
+    assert ui.credit_if_active(shop, row) is None
+    assert ui.credit_if_active(shop, row, reviewer=7, observed_note=row["note"]) is None
+    assert ui.credit_if_active(shop, row, reviewer=42, observed_note="SL-" + "0" * 32) is None
+    assert ui.credit_if_active(shop, row, reviewer=42, observed_note=row["note"]) == (Decimal("4.0"), Decimal("5.25"))
+    assert wallet[123] == 5.25
+    assert ui.credit_if_active(shop, row, reviewer=42, observed_note=row["note"]) is None
+    assert wallet[123] == 5.25
+    credits = store.history(intent_id=row["id"])
+    assert credits[0]["reviewed_by"] == 42
+    notifications = [store.take_notification(), store.take_notification()]
+    assert {n["recipient"] for n in notifications} == {42, 123}
+    customer = next(n for n in notifications if n["recipient"] == 123)
+    assert "Previous Balance: 4.00" in customer["payload"]["text"]
+    assert "New Balance: 5.25" in customer["payload"]["text"]
+    assert "Deposit Confirmed" in customer["payload"]["text"]
+    admin = next(n for n in notifications if n["recipient"] == 42)
+    assert "Payer UID: 123456788" in admin["payload"]["text"]
+    assert len(admin["payload"]["buttons"]) == 2
+    assert store.take_notification() is None
+
+
+def test_deposit_message_has_verified_name_two_buttons_and_no_minimum():
+    intent = {"receiver_uid": RECEIVER, "note": NOTE}
+    rendered = ui.render_deposit(intent, "SupremeLeaderShop", True)
+    assert "SupremeLeaderShop" in rendered and RECEIVER in rendered
+    assert "minimum" not in rendered.lower() and "maximum" not in rendered.lower()
+    assert "18-digit" in rendered and NOTE in rendered
+    assert len(ui.deposit_keyboard(intent).inline_keyboard[0]) == 2
