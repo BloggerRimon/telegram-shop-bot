@@ -156,8 +156,10 @@ def test_top_up_button_visible_with_verified_uid_but_deposit_intake_off(monkeypa
     monkeypatch.setenv("BINANCE_PAY_RECEIVER_UID", RECEIVER)
     monkeypatch.delenv("BINANCE_PAY_API_KEY", raising=False)
     monkeypatch.delenv("BINANCE_PAY_API_SECRET", raising=False)
-    keyboard = bot.deposit_amount_keyboard(user_id=123)
-    assert keyboard.inline_keyboard[0][0].callback_data == "bpay:open"
+    keyboard = bot.deposit_menu_keyboard(user_id=123)
+    assert [button.callback_data for row in keyboard.inline_keyboard for button in row] == [
+        "dep_method_crypto", "bpay:open", "bpay:history", "user_back_to_dashboard",
+    ]
     assert not ui.customer_enabled(bot, 123)
 
 

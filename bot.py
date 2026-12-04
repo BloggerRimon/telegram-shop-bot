@@ -8874,7 +8874,24 @@ def dashboard_emoji_input_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def deposit_amount_keyboard(back_callback: str = "user_back_to_dashboard", styled: bool = True, user_id: int = None) -> InlineKeyboardMarkup:
+def deposit_menu_keyboard(styled: bool = True, user_id: int = None) -> InlineKeyboardMarkup:
+    rows = [[make_styled_inline_button(
+        "💳 Crypto Address", callback_data="dep_method_crypto", style="primary" if styled else None,
+    )]]
+    if USE_DATABASE and binance_pay.receiver_uid():
+        rows.extend([
+            [make_styled_inline_button("💛 Binance Pay · USDT", callback_data="bpay:open",
+                                       style="success" if styled else None)],
+            [InlineKeyboardButton("📜 Binance Pay History", callback_data="bpay:history")],
+        ])
+    rows.append([make_styled_inline_button(
+        f"🏠 {t(user_id, 'back_to_menu')}", callback_data="user_back_to_dashboard",
+        style="danger" if styled else None,
+    )])
+    return InlineKeyboardMarkup(rows)
+
+
+def deposit_amount_keyboard(back_callback: str = "user_dashboard_topup", styled: bool = True, user_id: int = None) -> InlineKeyboardMarkup:
     amount_style = "primary" if styled else None
     rows = [
         [
@@ -8892,9 +8909,6 @@ def deposit_amount_keyboard(back_callback: str = "user_back_to_dashboard", style
             style=("danger" if back_callback in {"user_dashboard", "user_back_to_dashboard"} else "primary") if styled else None,
         )],
     ]
-    if USE_DATABASE and binance_pay.receiver_uid():
-        rows.insert(0, [InlineKeyboardButton("💛 Binance Pay · USDT", callback_data="bpay:open"),
-                        InlineKeyboardButton("📜 Binance Pay History", callback_data="bpay:history")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -8904,12 +8918,6 @@ def payment_method_keyboard(prefix: str, styled: bool = False, user_id: int = No
         [make_styled_inline_button("💸 Crypto Address", callback_data=f"{prefix}_method_crypto", style="primary" if styled else None)],
         [make_styled_inline_button(f"⬅️ {t(user_id, 'back')}", callback_data=f"{prefix}_back", style="primary" if styled else None)],
     ]
-    if prefix == "dep":
-        rows.append([make_styled_inline_button(
-            f"🏠 {t(user_id, 'back_to_menu')}",
-            callback_data="user_back_to_dashboard",
-            style="danger" if styled else None,
-        )])
     return InlineKeyboardMarkup(rows)
 
 
@@ -11032,15 +11040,15 @@ def render_buy_summary(product_id: str, qty: int, wallet_balance: float, user_id
 
 
 def render_deposit_text(user_id: int = None) -> str:
-    return f"💳 <b>{t(user_id, 'deposit').upper()}</b>\n\n<b>{t(user_id, 'choose_quantity')}:</b>"
+    return f"💳 <b>{t(user_id, 'deposit').upper()}</b>\n\n{t(user_id, 'choose_payment_method')}"
 
 
-def render_deposit_method_text(amount: float, user_id: int = None) -> str:
-    return (
-        f"💳 <b>{t(user_id, 'select_payment_method').upper()}</b>\n\n"
-        f"<b>{t(user_id, 'amount_to_deposit')}:</b> {format_money(amount)}\n\n"
-        f"<b>{t(user_id, 'choose_payment_method')}</b>"
-    )
+def render_deposit_amount_text(user_id: int = None) -> str:
+    return f"💳 <b>Crypto Address</b>\n\n{t(user_id, 'amount_to_deposit')}"
+
+
+def render_deposit_network_text(user_id: int = None) -> str:
+    return f"🌐 <b>{t(user_id, 'select_network').upper()}</b>\n\n{t(user_id, 'choose_crypto')}"
 
 
 def render_manual_payment_text(amount: float, method: str, details: str, user_id: int = None) -> str:
@@ -17254,12 +17262,12 @@ async def client_menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif command == "/wallet":
         await send_client_main_text(update, render_wallet_text(user_id))
     elif command == "/topup":
-        user_state[user_id] = {"step": "deposit_amount"}
+        user_state[user_id] = {"step": "deposit_menu"}
         await send_user_inline_from_text_with_style_fallback(
             update,
             render_deposit_text(user_id),
-            deposit_amount_keyboard(user_id=user_id),
-            deposit_amount_keyboard(styled=False, user_id=user_id),
+            deposit_menu_keyboard(user_id=user_id),
+            deposit_menu_keyboard(styled=False, user_id=user_id),
         )
     elif command == "/orders":
         text, page, _ = render_user_orders_page(user_id)
@@ -19042,12 +19050,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 deposit_custom_amount_keyboard(styled=False, user_id=user_id),
             )
             return
-        user_state[user_id] = {"step": "deposit_payment_method", "amount": amount}
+        user_state[user_id] = {"step": "deposit_network", "amount": amount}
         await send_user_inline_from_text_with_style_fallback(
             update,
-            render_deposit_method_text(amount, user_id),
-            payment_method_keyboard("dep", styled=True, user_id=user_id),
-            payment_method_keyboard("dep", styled=False, user_id=user_id),
+            render_deposit_network_text(user_id),
+            network_keyboard("dep", styled=True, user_id=user_id),
+            network_keyboard("dep", styled=False, user_id=user_id),
         )
         return
 
@@ -19084,12 +19092,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "💳 Top Up":
         if not await ensure_channel_access(update, context):
             return
-        user_state[user_id] = {"step": "deposit_amount"}
+        user_state[user_id] = {"step": "deposit_menu"}
         await send_user_inline_from_text_with_style_fallback(
             update,
             render_deposit_text(user_id),
-            deposit_amount_keyboard(user_id=user_id),
-            deposit_amount_keyboard(styled=False, user_id=user_id),
+            deposit_menu_keyboard(user_id=user_id),
+            deposit_menu_keyboard(styled=False, user_id=user_id),
         )
         return
 
@@ -22374,12 +22382,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if data == "user_dashboard_topup":
             if not await ensure_channel_access(update, context):
                 return
-            user_state[user_id] = {"step": "deposit_amount"}
+            user_state[user_id] = {"step": "deposit_menu"}
             await edit_user_dashboard_panel(
                 query,
                 render_deposit_text(user_id),
-                deposit_amount_keyboard(user_id=user_id),
-                fallback_keyboards=[deposit_amount_keyboard(styled=False, user_id=user_id)],
+                deposit_menu_keyboard(user_id=user_id),
+                fallback_keyboards=[deposit_menu_keyboard(styled=False, user_id=user_id)],
             )
             return
 
@@ -23093,12 +23101,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("dep_amt_"):
         amount = float(data.replace("dep_amt_", ""))
-        user_state[user_id] = {"step": "deposit_payment_method", "amount": amount}
+        user_state[user_id] = {"step": "deposit_network", "amount": amount}
         await send_user_inline_with_style_fallback(
             query,
-            render_deposit_method_text(amount, user_id),
-            payment_method_keyboard("dep", styled=True, user_id=user_id),
-            payment_method_keyboard("dep", styled=False, user_id=user_id),
+            render_deposit_network_text(user_id),
+            network_keyboard("dep", styled=True, user_id=user_id),
+            network_keyboard("dep", styled=False, user_id=user_id),
         )
         return
 
@@ -23112,53 +23120,23 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if data == "dep_back":
+    if data in {"dep_method_crypto", "dep_back", "dep_back_method"}:
         user_state[user_id] = {"step": "deposit_amount"}
         await send_user_inline_with_style_fallback(
             query,
-            render_deposit_text(user_id),
+            render_deposit_amount_text(user_id),
             deposit_amount_keyboard(user_id=user_id),
             deposit_amount_keyboard(styled=False, user_id=user_id),
         )
         return
 
     if data == "dep_method_bybit":
-        amount = user_state.get(user_id, {}).get("amount")
-        if amount is not None:
-            styled_keyboard = payment_method_keyboard("dep", styled=True, user_id=user_id)
-            fallback_keyboard = payment_method_keyboard("dep", styled=False, user_id=user_id)
-        else:
-            styled_keyboard = user_back_to_menu_keyboard(user_id=user_id)
-            fallback_keyboard = user_back_to_menu_keyboard(styled=False, user_id=user_id)
+        user_state[user_id] = {"step": "deposit_menu"}
         await send_user_inline_with_style_fallback(
             query,
             "Bybit payment is currently unavailable. Please use another payment method.",
-            styled_keyboard,
-            fallback_keyboard,
-        )
-        return
-
-    if data == "dep_method_crypto":
-        user_state[user_id]["step"] = "deposit_network"
-        await send_user_inline_with_style_fallback(
-            query,
-            f"🌐 <b>{t(user_id, 'select_network').upper()}</b>\n\n{t(user_id, 'choose_crypto')}",
-            network_keyboard("dep", styled=True, user_id=user_id),
-            network_keyboard("dep", styled=False, user_id=user_id),
-        )
-        return
-
-    if data == "dep_back_method":
-        amount = user_state.get(user_id, {}).get("amount")
-        if amount is None:
-            await query.answer("Please start a new deposit request.", show_alert=True)
-            return
-        user_state[user_id]["step"] = "deposit_payment_method"
-        await send_user_inline_with_style_fallback(
-            query,
-            render_deposit_method_text(amount, user_id),
-            payment_method_keyboard("dep", styled=True, user_id=user_id),
-            payment_method_keyboard("dep", styled=False, user_id=user_id),
+            deposit_menu_keyboard(user_id=user_id),
+            deposit_menu_keyboard(styled=False, user_id=user_id),
         )
         return
 
@@ -23216,7 +23194,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_state[user_id]["step"] = "deposit_network"
         await send_user_inline_with_style_fallback(
             query,
-            f"🌐 <b>{t(user_id, 'select_network').upper()}</b>\n\n{t(user_id, 'choose_crypto')}",
+            render_deposit_network_text(user_id),
             network_keyboard("dep", styled=True, user_id=user_id),
             network_keyboard("dep", styled=False, user_id=user_id),
         )
@@ -23226,7 +23204,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_state[user_id]["step"] = "deposit_network"
         await send_user_inline_with_style_fallback(
             query,
-            f"🌐 <b>{t(user_id, 'select_network').upper()}</b>\n\n{t(user_id, 'choose_crypto')}",
+            render_deposit_network_text(user_id),
             network_keyboard("dep", styled=True, user_id=user_id),
             network_keyboard("dep", styled=False, user_id=user_id),
         )

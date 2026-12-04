@@ -238,8 +238,9 @@ async def callback(shop, update, context, data):
         return
     if data == "bpay:cancel":
         if shop.user_state.get(user_id, {}).get("step") == "binance_order":
-            shop.user_state[user_id] = {"step": "deposit_amount"}
-        await message.reply_text("Binance Pay request closed.", reply_markup=shop.deposit_amount_keyboard(user_id=user_id))
+            shop.user_state[user_id] = {"step": "deposit_menu"}
+        await message.reply_text(shop.render_deposit_text(user_id), parse_mode="HTML",
+                                 reply_markup=shop.deposit_menu_keyboard(styled=False, user_id=user_id))
         return
     if data in {"bpay:admin", "bpay:search"} or data.startswith(("bpay:retry:", "bpay:approve:", "bpay:adminhistory:")):
         if not shop.is_admin(user_id) or not shop.USE_DATABASE:
@@ -277,7 +278,12 @@ async def callback(shop, update, context, data):
         return
     if data == "bpay:history" and shop.USE_DATABASE:
         rows = await asyncio.to_thread(store.history, user_id=user_id)
-        await message.reply_text("Binance Pay history\n\n" + ("\n".join(map(describe, rows)) or "No submitted payments."))
+        await message.reply_text(
+            "Binance Pay history\n\n" + ("\n".join(map(describe, rows)) or "No submitted payments."),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ Back", callback_data="user_dashboard_topup")],
+            ]),
+        )
         return
     if not customer_enabled(shop, user_id):
         await message.reply_text(UNAVAILABLE, reply_markup=deposit_keyboard(None, submitting=True))
