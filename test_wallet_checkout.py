@@ -85,6 +85,32 @@ def test_stale_database_revision_rolls_back_wallet_order_stock_and_claim(wallet,
         assert conn.execute("SELECT count(*) FROM wallet_operations").fetchone() == (0,)
 
 
+def test_replacement_worker_waits_and_reloads_after_purchase(pg):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    waiting = Event()
+
+    def replacement():
+        waiting.set()
+        with database.bot_process_slot(wait_seconds=5):
+            return database.load_state()
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with database.bot_process_slot():
+            with pytest.raises(RuntimeError, match="still owns the PostgreSQL worker lock"):
+                with database.bot_process_slot(wait_seconds=0):
+                    pytest.fail("A competing worker entered the live writer slot")
+            successor = workers.submit(replacement)
+            assert waiting.wait(2)
+            assert database.save_wallet_operation("worker-handoff-checkout", {"purchase_count": 1})
+            assert not successor.done()
+        assert successor.result(timeout=6) == {"purchase_count": 1}
+        with database.bot_process_slot():
+            assert not database.save_wallet_operation("worker-handoff-checkout", {"purchase_count": 2})
+            assert database.load_state() == {"purchase_count": 1}
+
+
 def test_admin_balance_confirmation_is_exact_authorized_and_single_use(wallet):
     admin = next(iter(bot.ADMIN_IDS))
     bot.admin_temp[admin] = {

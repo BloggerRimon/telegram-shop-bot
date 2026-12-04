@@ -23470,4 +23470,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if USE_DATABASE:
+        if db is None:
+            raise RuntimeError("Cannot acquire bot worker lock without database.py")
+        with db.bot_process_slot():
+            print("Acquired PostgreSQL bot worker lock", flush=True)
+            main()
+    else:
+        main()

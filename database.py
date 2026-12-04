@@ -1,5 +1,7 @@
 import os
 import json
+import threading
+import time
 from datetime import datetime
 from decimal import Decimal
 from contextlib import contextmanager
@@ -10,6 +12,7 @@ from psycopg.types.json import Jsonb
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 _state_revision = 0
+_BOT_PROCESS_LOCK = 0x53555052454D45
 
 
 def _json_default(value):
@@ -52,6 +55,37 @@ def get_conn():
         raise
     finally:
         conn.close()
+
+
+@contextmanager
+def bot_process_slot(wait_seconds=60):
+    """Hold one PostgreSQL session lock across startup, polling and shutdown."""
+    with psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=5) as owner:
+        deadline = time.monotonic() + wait_seconds
+        while not owner.execute("SELECT pg_try_advisory_lock(%s)", (_BOT_PROCESS_LOCK,)).fetchone()[0]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Another bot process still owns the PostgreSQL worker lock")
+            time.sleep(min(1, remaining))
+
+        stopped = threading.Event()
+
+        def check_session():
+            while not stopped.wait(5):
+                try:
+                    owner.execute("SELECT 1")
+                except psycopg.Error:
+                    # A lost session can no longer exclude a replacement worker.
+                    print("Bot lost its PostgreSQL worker lock; exiting for a fresh state load", flush=True)
+                    os._exit(1)
+
+        monitor = threading.Thread(target=check_session, name="bot-worker-lock", daemon=True)
+        monitor.start()
+        try:
+            yield
+        finally:
+            stopped.set()
+            monitor.join()
 
 
 def init_db():
