@@ -1,3 +1,4 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from decimal import Decimal
@@ -9,6 +10,7 @@ import pytest
 import binance_pay as pay
 import binance_pay_store as store
 import binance_pay_ui as ui
+import binance_pay_verifier as verifier
 import database
 from test_cryptomus_idempotency import pg  # Disposable schema fixture.
 
@@ -376,6 +378,73 @@ def test_customer_lookup_throttle_applies_across_intents(pg):
     second = store.open_intent(123, RECEIVER, Decimal("10"))
     assert store.begin_check(first["id"], user_id=123)
     assert store.begin_check(second["id"], user_id=123) is None
+
+
+def test_signed_render_retry_credits_only_the_intent_owner_once(pg, monkeypatch):
+    from threading import RLock
+
+    for name in ("AUTO_CREDIT", "NEW_PAYMENTS", "NOTE_VERIFIED", "COMPLETION_VERIFIED"):
+        monkeypatch.setenv(f"BINANCE_PAY_{name}", "1")
+    monkeypatch.setenv("BINANCE_PAY_VERIFIER_URL", "https://test.onrender.com/verify")
+    monkeypatch.setenv("BINANCE_PAY_VERIFIER_SECRET", "a1" * 32)
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_UID", RECEIVER)
+    monkeypatch.setenv("BINANCE_PAY_API_KEY", "fake-read-only-key")
+    monkeypatch.setenv("BINANCE_PAY_API_SECRET", "fake-binance-secret")
+    intent = store.open_intent(123, RECEIVER, Decimal("1.25"))
+    bad = store.open_intent(456, RECEIVER, Decimal("1.25"))
+    status, claim = store.submit(intent["id"], 123, ORDER)
+    assert status == "submitted"
+    wrong_claim = store.submit(bad["id"], 456, ORDER)[1]
+    payload = history()
+    created = int(intent["created_at"].timestamp() * 1000)
+    payload["data"][0].update(note=intent["note"], transactionTime=created + 50)
+    now_ms = created + 1000
+    monkeypatch.setattr(pay, "time", lambda: now_ms / 1000)
+    upstream = Mock(side_effect=lambda url, **kw: Mock(
+        status_code=200, json=lambda: {"serverTime": now_ms} if url.endswith("/time") else payload,
+    ))
+    monkeypatch.setattr(pay.requests, "get", upstream)
+    nonces = {}
+
+    def exchange(url, *, data, headers, **kwargs):
+        from contextlib import nullcontext
+        from io import BytesIO
+
+        signed = headers["X-Pay-Signature"]
+        key = verifier.verifier_key()
+        now = int(verifier.time())
+        assert verifier.verify_request(key, data + b" ", signed, nonces, now) is None
+        body, proof = verifier.verify_request(key, data, signed, nonces, now)
+        assert verifier.verify_request(key, data, signed, nonces, now) is None
+        return nullcontext(SimpleNamespace(status_code=200, raw=BytesIO(body),
+                                           headers={"X-Pay-Signature": proof}))
+
+    mock_post = Mock(side_effect=pay.requests.Timeout())
+    monkeypatch.setattr(verifier.requests, "post", mock_post)
+    wallet = {123: 4.00, 456: 0.00}
+    shop = SimpleNamespace(
+        ADMIN_IDS={42}, user_profiles={}, topup_credit_lock=RLock(),
+        wallet_balance_usd=lambda uid: Decimal(str(wallet[uid])),
+        user_wallet=wallet, _json_safe=lambda state: state, build_state_snapshot=lambda: {"wallet": wallet},
+        add_transaction_record=Mock(return_value={"id": 61235}), discard_wallet_records=Mock(),
+    )
+    assert asyncio.run(ui.check_claim(shop, claim, 123))["status"] == "api_unavailable"
+    assert wallet[123] == 4.00 and not store.retryable_checks()
+    mock_post.side_effect = exchange
+    assert asyncio.run(ui.check_claim(shop, wrong_claim, 456))["status"] == "ownership_conflict"
+    with store.cursor() as cur:
+        cur.execute("UPDATE binance_pay_intents SET checked_at=NOW()-INTERVAL '121 seconds', status='checking' WHERE id=%s",
+                    (intent["id"],))
+    asyncio.run(ui.retry_job(SimpleNamespace(job=SimpleNamespace(data=shop))))
+    assert wallet == {123: 5.25, 456: 0.00}
+    assert store.history(intent_id=intent["id"])[0]["status"] == "credited"
+    assert asyncio.run(ui.check_claim(shop, claim, 123)) is None
+    shop.add_transaction_record.assert_called_once()
+    with store.cursor() as cur:
+        cur.execute("SELECT count(*) AS credits FROM binance_pay_credits")
+        assert cur.fetchone()["credits"] == 1
+        cur.execute("SELECT count(*) AS notices FROM binance_pay_notifications WHERE kind='credited'")
+        assert cur.fetchone()["notices"] == 2
 
 
 def test_notes_remain_reserved_after_expiry_and_credit(pg, monkeypatch):

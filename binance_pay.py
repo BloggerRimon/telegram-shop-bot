@@ -36,6 +36,13 @@ def receiver_uid():
 
 
 def can_lookup():
+    if os.getenv("BINANCE_PAY_VERIFIER_URL"):
+        from binance_pay_verifier import remote_config
+        return bool(receiver_uid() and remote_config())
+    return can_lookup_direct()
+
+
+def can_lookup_direct():
     return bool(receiver_uid() and os.getenv("BINANCE_PAY_API_KEY", "").strip()
                 and os.getenv("BINANCE_PAY_API_SECRET", "").strip())
 
@@ -118,11 +125,17 @@ def validate_history(payload, order, receiver, note, created_ms, expires_ms, now
 
 
 def lookup(order, receiver, note, created_ms, expires_ms, expected_amount=None):
-    if not can_lookup() or (order is not None and not ORDER_ID.fullmatch(order)):
+    if os.getenv("BINANCE_PAY_VERIFIER_URL"):
+        from binance_pay_verifier import remote_lookup
+        return remote_lookup(order, receiver, note, created_ms, expires_ms, expected_amount)
+    return lookup_direct(order, receiver, note, created_ms, expires_ms, expected_amount)
+
+
+def lookup_direct(order, receiver, note, created_ms, expires_ms, expected_amount=None, *, origin="https://api1.binance.com"):
+    if not can_lookup_direct() or (order is not None and not ORDER_ID.fullmatch(order)):
         return Verification("api_unavailable")
     if order is None and (not note or expected_amount is None):
         return Verification("api_unavailable")
-    origin = "https://api1.binance.com"
     try:
         clock = requests.get(f"{origin}/api/v3/time", timeout=(3, 5), allow_redirects=False)
         now_ms = clock.json().get("serverTime") if clock.status_code == 200 else None

@@ -51,11 +51,20 @@ def payment_instructions_enabled():
     return os.getenv("BINANCE_PAY_NEW_PAYMENTS") == "1" and pay.can_lookup()
 
 
+def automatic_credit_enabled():
+    return bool(
+        os.getenv("BINANCE_PAY_AUTO_CREDIT") == "1"
+        and os.getenv("BINANCE_PAY_NOTE_VERIFIED") == "1"
+        and os.getenv("BINANCE_PAY_COMPLETION_VERIFIED") == "1"
+        and payment_instructions_enabled()
+    )
+
+
 def deposit_keyboard(intent=None, submitting=False):
     buttons = []
     if intent and not submitting:
         buttons.append(InlineKeyboardButton(
-            "📋 Copy Binance UID", api_kwargs={"copy_text": {"text": intent["receiver_uid"]}},
+            "📋 Copy UID", api_kwargs={"copy_text": {"text": intent["receiver_uid"]}},
         ))
     if intent and intent.get("expected_amount") is not None:
         intent_id = intent["id"]
@@ -64,7 +73,7 @@ def deposit_keyboard(intent=None, submitting=False):
         ))
         return InlineKeyboardMarkup([
             buttons,
-            [InlineKeyboardButton("🔎 Verify Payment", callback_data=f"bpay:verify:{intent_id}"),
+            [InlineKeyboardButton("✅ Verify Payment", callback_data=f"bpay:verify:{intent_id}"),
              InlineKeyboardButton("❌ Cancel", callback_data=f"bpay:cancel:{intent_id}")],
         ])
     buttons.append(InlineKeyboardButton("❌ Cancel", callback_data="bpay:cancel"))
@@ -96,10 +105,18 @@ def render_deposit(intent, name, accepting_payments):
                 "Already paid? Reply with your 18-digit Order ID for review.")
     amount = intent.get("expected_amount")
     if amount is not None:
-        return (header + f"<b>Amount:</b> {amount:.2f} USDT\n"
-                f"<b>Note:</b> <code>{intent['note']}</code>\n"
+        confirmation = "\n\n✅ Your wallet will be credited after successful verification." if automatic_credit_enabled() else ""
+        return ("💛 <b>BINANCE PAY · USDT</b>\n\n"
+                f"👤 <b>Receiver:</b> {escape(name)}\n"
+                f"🆔 <b>Binance UID:</b> <code>{intent['receiver_uid']}</code>\n\n"
+                f"💰 <b>Amount:</b> {amount:.2f} USDT\n"
+                f"📝 <b>Payment Note:</b> <code>{intent['note']}</code>\n"
                 "<b>Expiry:</b> 15 minutes from creation\n\n"
-                "Send the exact amount with the note, then tap <b>Verify Payment</b>.")
+                "<b>How to Pay</b>\n"
+                "1. Open Binance → Pay → Send.\n"
+                "2. Enter the UID, exact amount and note.\n"
+                "3. Pay, then tap <b>Verify Payment</b> or reply with the 18-digit Order ID."
+                + confirmation)
     return (header + f"<b>Note:</b> <code>{intent['note']}</code>\n\n"
             "Send USDT with this note. Then reply with your 18-digit Order ID.")
 
@@ -175,16 +192,13 @@ async def review_panel(message, rows):
 
 
 def credit_if_active(shop, intent, *, reviewer=None, observed_note=None):
-    if reviewer is None and os.getenv("BINANCE_PAY_AUTO_CREDIT") != "1":
+    if reviewer is None and not automatic_credit_enabled():
         return None
     if intent["receiver_uid"] != pay.receiver_uid() or intent["status"] not in {"ownership_verified", "ownership_pending"}:
         return None
     if reviewer is None and (
         intent["status"] != "ownership_verified" or not intent["payment_final"]
         or intent.get("expected_amount") is None
-        or os.getenv("BINANCE_PAY_NOTE_VERIFIED") != "1"
-        or os.getenv("BINANCE_PAY_COMPLETION_VERIFIED") != "1"
-        or not payment_instructions_enabled()
     ):
         return None
     if reviewer is not None and (not shop.is_admin(reviewer) or reviewer == intent["user_id"]
@@ -248,6 +262,14 @@ async def notification_job(context):
             LOG.warning("Binance Pay notice needs review: %s", type(exc).__name__)
         finally:
             await asyncio.to_thread(store.mark_notification, notice, delivered)
+
+
+async def retry_job(context):
+    if not os.getenv("BINANCE_PAY_VERIFIER_URL") or not payment_instructions_enabled():
+        return
+    shop = context.job.data
+    for claim in await asyncio.to_thread(store.retryable_checks):
+        await check_claim(shop, claim)
 
 
 async def check_claim(shop, claim, customer_id=None):
@@ -452,6 +474,6 @@ async def text_step(shop, update, context, state, text):
 async def replied_intent(shop, message, user_id):
     reply = message.reply_to_message
     if (not shop.USE_DATABASE or message.chat_id != user_id
-            or not (reply.text or "").startswith("💛 USDT Deposit via Binance Pay")):
+            or not (reply.text or "").startswith(("💛 USDT Deposit via Binance Pay", "💛 BINANCE PAY · USDT"))):
         return None
     return await asyncio.to_thread(store.prompt_intent, user_id, reply.message_id)

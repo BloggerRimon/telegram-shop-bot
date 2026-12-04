@@ -27,6 +27,23 @@ personal Pay API documents no programmatic QR creation endpoint.
   a controlled pilot proves exact sender note and reliable completion evidence.
   All four gates must be enabled explicitly for unattended credit.
 
+## Optional dedicated verifier
+
+With Binance authorization for the account and hosting location, run
+`python -m binance_pay_verifier` as the start command on the existing Render
+service. Its health check is `/health`. Set the verified receiver UID, read-only
+Binance credentials and a random 32-byte hex `BINANCE_PAY_VERIFIER_SECRET` on
+Render. Set the same transport secret and `BINANCE_PAY_VERIFIER_URL` (the HTTPS
+Render URL ending in `/verify`) on Railway. The Binance key stays on the verifier
+for this path. A configured verifier URL prevents fallback to a direct request.
+Signed requests expire after two minutes, and the response signature binds the
+response to that request's nonce. No wallet mutation takes place on Render.
+
+Railway retains intents and retry state in PostgreSQL. When funding is enabled,
+it can recheck recent amount-bound attempts after a temporary outage or an
+interrupted check. After the bounded retry window, unresolved claims remain
+available for review. Free-service cold starts can delay a response.
+
 ## Admin review
 
 Open Deposits → Binance Pay Reviews. Recheck the submitted Order ID if the API

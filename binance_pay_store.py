@@ -136,10 +136,23 @@ def begin_check(intent_id, user_id=None):
             UPDATE binance_pay_intents SET checked_at = NOW(), check_token = %s, status = 'checking'
             WHERE id = %s AND (order_id IS NOT NULL OR expected_amount IS NOT NULL)
             AND (%s::bigint IS NULL OR user_id = %s) AND status NOT IN ('credited', 'used')
-            AND (checked_at IS NULL OR checked_at <= NOW() - INTERVAL '60 seconds')
+            AND (checked_at IS NULL OR checked_at <= NOW() - INTERVAL '120 seconds')
             RETURNING *
         """, (token, intent_id, user_id, user_id))
         return cur.fetchone()
+
+
+def retryable_checks():
+    with cursor() as cur:
+        cur.execute("""
+            SELECT * FROM binance_pay_intents
+            WHERE status IN ('api_unavailable', 'not_found', 'checking')
+              AND expected_amount IS NOT NULL
+              AND checked_at <= NOW() - INTERVAL '120 seconds'
+              AND expires_at >= NOW() - INTERVAL '1 hour'
+            ORDER BY checked_at, id LIMIT 5
+        """)
+        return cur.fetchall()
 
 
 def finish_check(intent, result, pending_notifications=()):

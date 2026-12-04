@@ -23461,6 +23461,10 @@ def main():
 
     if USE_DATABASE and app.job_queue is not None:
         app.job_queue.run_repeating(binance_pay_ui.notification_job, interval=15, first=15)
+        app.job_queue.run_repeating(
+            binance_pay_ui.retry_job, interval=120, first=120, data=sys.modules[__name__],
+            job_kwargs={"max_instances": 1, "coalesce": True},
+        )
 
     # Old custom blockchain scanner disabled. NOWPayments webhook is the main verifier.
     # app.job_queue.run_repeating(background_job, interval=60, first=30)
