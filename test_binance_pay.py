@@ -214,9 +214,15 @@ def test_admin_approval_uses_official_note_and_queues_success_once(pg, monkeypat
     customer = next(n for n in notifications if n["recipient"] == 123)
     assert "Previous Balance: 4.00" in customer["payload"]["text"]
     assert "New Balance: 5.25" in customer["payload"]["text"]
-    assert "Deposit Confirmed" in customer["payload"]["text"]
+    assert "BINANCE PAY DEPOSIT CONFIRMED" in customer["payload"]["text"]
+    assert "Amount Credited: 1.25 USDT" in customer["payload"]["text"]
+    assert f"Order ID: {ORDER}" in customer["payload"]["text"]
     admin = next(n for n in notifications if n["recipient"] == 42)
     assert "Payer UID: 123456788" in admin["payload"]["text"]
+    with store.cursor() as cur:
+        cur.execute("SELECT credited_at FROM binance_pay_credits WHERE order_id = %s", (ORDER,))
+        credited_at = cur.fetchone()["credited_at"]
+    assert f"Credited at: {credited_at.isoformat(timespec='seconds')}" in admin["payload"]["text"]
     assert len(admin["payload"]["buttons"]) == 2
     assert store.take_notification() is None
 

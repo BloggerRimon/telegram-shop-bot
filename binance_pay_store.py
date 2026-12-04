@@ -199,7 +199,7 @@ def history(user_id=None, order_id=None, intent_id=None):
         return cur.fetchall()
 
 
-def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=None, notifications=()):
+def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=None, build_notifications=None):
     """Claim both IDs in the same transaction as the authoritative wallet state."""
     with database.get_conn() as conn, conn.cursor() as cur:
         cur.execute("""
@@ -224,15 +224,17 @@ def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=N
             return False
         cur.execute("""
             INSERT INTO binance_pay_credits (order_id, transaction_id, intent_id, ledger_id)
-            VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING intent_id
+            VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING credited_at
         """, (intent["order_id"], intent["transaction_id"], intent["id"], ledger_id))
-        if cur.fetchone() is None:
+        credit = cur.fetchone()
+        if credit is None:
             conn.rollback()
             return False
         revision = database._write_state(cur, snapshot)
         cur.execute("UPDATE binance_pay_notifications SET state = 'superseded' "
                     "WHERE intent_id = %s AND kind = 'pending' AND state = 'ready'", (intent["id"],))
-        enqueue(cur, intent["id"], "credited", notifications)
+        if build_notifications is not None:
+            enqueue(cur, intent["id"], "credited", build_notifications(credit[0]))
     database._state_revision = revision
     return True
 

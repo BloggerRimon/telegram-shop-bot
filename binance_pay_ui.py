@@ -130,14 +130,15 @@ def admin_notice(shop, row, balances=None):
             f"Payment: {proof}\nOwnership: {ownership}")
     if balances:
         before, after = balances
-        text += f"\nPrevious balance: {before:.2f}\nNew balance: {after:.2f}"
+        text += (f"\nPrevious balance: {before:.2f}\nNew balance: {after:.2f}"
+                 f"\nCredited at: {row['credited_at'].isoformat(timespec='seconds')}")
     return {"text": text, "buttons": [[b.to_dict() for b in line] for line in admin_buttons(uid, row["id"])]}
 
 
 def success_notice(row, before, after):
-    return {"text": ("✅ <b>Binance Pay Deposit Confirmed</b>\n\n"
-                     f"💰 Credited: {row['amount']:.2f} USDT\n💵 Previous Balance: {before:.2f}\n"
-                     f"💚 New Balance: {after:.2f}\n🧾 Order ID: {row['order_id']}\n\n"
+    return {"text": ("✅ <b>BINANCE PAY DEPOSIT CONFIRMED</b>\n\n"
+                     f"💰 Amount Credited: {row['amount']:.2f} USDT\n🧾 Order ID: {row['order_id']}\n"
+                     f"💵 Previous Balance: {before:.2f}\n💚 New Balance: {after:.2f}\n\n"
                      "Thank you for choosing Supreme Leader Shop! 👑"), "parse_mode": "HTML"}
 
 
@@ -206,14 +207,17 @@ def credit_if_active(shop, intent, *, reviewer=None, observed_note=None):
             "provider": "Binance Pay", "order_id": intent["order_id"],
             "payment_id": intent["transaction_id"], "received_usdt": str(amount),
         })
+        def build_notifications(credited_at):
+            notices = [(user_id, success_notice(intent, before, after))]
+            details = admin_notice(shop, dict(intent, reviewed_by=reviewer, credited_at=credited_at), (before, after))
+            notices.extend((admin_id, details) for admin_id in shop.ADMIN_IDS)
+            return notices
+
         committed = False
         try:
-            notices = [(user_id, success_notice(intent, before, after))]
-            details = admin_notice(shop, dict(intent, reviewed_by=reviewer), (before, after))
-            notices.extend((admin_id, details) for admin_id in shop.ADMIN_IDS)
             committed = store.commit_credit(
                 intent, tx["id"], shop._json_safe(shop.build_state_snapshot()), reviewer=reviewer,
-                observed_note=observed_note, notifications=notices,
+                observed_note=observed_note, build_notifications=build_notifications,
             )
         finally:
             if not committed:
