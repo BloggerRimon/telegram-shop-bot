@@ -1,4 +1,5 @@
 import os
+import customer_admin
 import sys
 import asyncio
 import hashlib
@@ -14,7 +15,7 @@ import string
 import time
 from uuid import UUID
 import httpx
-from telegram.error import NetworkError, RetryAfter, TelegramError
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError
 import requests
 from decimal import Decimal, InvalidOperation, localcontext, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
 from datetime import date, datetime, timedelta
@@ -27,6 +28,7 @@ from telegram import (
     ReplyKeyboardRemove,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    KeyboardButton,
     MessageEntity,
 )
 from telegram.ext import (
@@ -446,7 +448,6 @@ topup_credit_lock = threading.RLock()
 # both purchase and refund operations idempotent across callback retries/restarts.
 manual_order_lock = threading.RLock()
 manual_admin_notification_in_progress = set()
-manual_refund_notification_in_progress = set()
 MANUAL_DELIVERY = "manual"
 AUTOMATIC_DELIVERY = "automatic"
 MANUAL_AWAITING_STATUS = "Awaiting Manual Delivery"
@@ -1840,7 +1841,8 @@ def format_user_link(user_id: int) -> str:
     return "No username"
 
 
-async def notify_admin_order(bot, user_id: int, product_id: str, qty: int, total: float, payment_type: str):
+async def notify_admin_order(bot, user_id: int, product_id: str, qty: int, total: float, payment_type: str,
+                             *, delivery_failed_order=None):
     product = PRODUCTS.get(product_id, {})
     real_stock = get_product_stock(product_id) if product_id in PRODUCTS else 0
     display_stock = get_display_stock(product_id) if product_id in PRODUCTS else 0
@@ -1859,8 +1861,10 @@ async def notify_admin_order(bot, user_id: int, product_id: str, qty: int, total
         )
 
     text = (
-        "🛒 <b>NEW PURCHASE NOTIFICATION</b>\n\n"
-        f"<b>User:</b> {format_user_link(user_id)}\n"
+        ("🚨 <b>ORDER DELIVERY ERROR</b>\n\n"
+         f"<b>Order:</b> #{delivery_failed_order['id']}\n" if delivery_failed_order else
+         "🛒 <b>NEW PURCHASE NOTIFICATION</b>\n\n")
+        + f"<b>User:</b> {format_user_link(user_id)}\n"
         f"<b>User ID:</b> <code>{user_id}</code>\n"
         f"<b>Product:</b> {escape_html(product.get('name', product_id))}\n"
         f"<b>Quantity:</b> {qty}\n"
@@ -1871,7 +1875,8 @@ async def notify_admin_order(bot, user_id: int, product_id: str, qty: int, total
     )
     for admin_id in ADMIN_IDS:
         try:
-            await bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML", disable_web_page_preview=True)
+            markup = {"reply_markup": order_review_keyboard(delivery_failed_order)} if delivery_failed_order else {}
+            await bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML", disable_web_page_preview=True, **markup)
         except Exception as e:
             print(f"⚠️ Failed to notify admin {admin_id}:", e)
 
@@ -5680,6 +5685,7 @@ def render_balance_adjust_preview(admin_id: int) -> str:
     return (
         "💰 <b>CONFIRM BALANCE UPDATE</b>\n\n"
         f"<b>Action:</b> {action_text}\n"
+        f"<b>Customer:</b> {escape_html(customer_admin.label(user_profiles.get(target_user_id, {}), target_user_id))}\n"
         f"<b>User ID:</b> <code>{target_user_id}</code>\n"
         f"<b>Current Balance:</b> {format_money(current_balance)}\n"
         f"<b>Change:</b> {change_text}\n"
@@ -5690,7 +5696,7 @@ def render_balance_adjust_preview(admin_id: int) -> str:
 
 
 def balance_adjust_confirm_keyboard(nonce) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+    return styled_admin_keyboard([
         [InlineKeyboardButton("✅ Confirm Update", callback_data=f"balance_confirm_update:{nonce}")],
         [InlineKeyboardButton("❌ Cancel", callback_data="admin_cancel_flow")],
     ])
@@ -5799,7 +5805,7 @@ def render_gold_vip_price_preview(admin_id: int) -> str:
 
 
 def gold_vip_price_confirm_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+    return styled_admin_keyboard([
         [InlineKeyboardButton("✅ Confirm VIP Price", callback_data="vip_confirm_price")],
         [InlineKeyboardButton("❌ Cancel", callback_data="admin_cancel_flow")],
     ])
@@ -5916,7 +5922,7 @@ def flash_deal_admin_keyboard() -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton("🛑 Cancel Active Deal", callback_data="flash_cancel_active")])
     rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="flash_refresh")])
     rows.append([InlineKeyboardButton("⬅️ Close", callback_data="flash_close")])
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def flash_deal_product_select_keyboard() -> InlineKeyboardMarkup:
@@ -6341,7 +6347,7 @@ def admin_notify_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🔄 Refresh", callback_data="admin_notify_refresh")],
         [InlineKeyboardButton("⬅️ Close", callback_data="admin_notify_close")],
     ]
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def admin_notify_product_select_keyboard() -> InlineKeyboardMarkup:
@@ -6568,6 +6574,41 @@ def user_language_keyboard(user_id: int) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(f"⬅️ {t(user_id, 'back_to_menu')}", callback_data="user_dashboard")])
     return InlineKeyboardMarkup(rows)
 
+def admin_button_style(label):
+    if label in {"💰 User Balance", "🎟 Promo Admin", "👑 Gold VIP", "⚡ Flash Deal"}:
+        return "success"
+    if label == "🚪 Exit Admin":
+        return "danger"
+    text = label.casefold()
+    if label.startswith(("⬅", "🏠", "◀", "▶")) or any(
+        word in text for word in ("cancel", "back", "close", "next", "previous")
+    ):
+        return None
+    if label.startswith(("➖", "🗑")) or any(
+        word in text for word in ("remove", "delete", "disable", "revoke", "reject", "refund")
+    ):
+        return "danger"
+    if label.startswith(("✅", "➕")) or any(
+        word in text for word in ("confirm", "save", "enable", "create", "approve")
+    ):
+        return "success"
+    return "primary"
+
+
+def styled_admin_keyboard(rows):
+    styled_rows = []
+    for row in rows:
+        buttons = []
+        for button in row:
+            color = admin_button_style(button.text)
+            fields = button.to_dict()
+            if color and (button.callback_data or button.url) and "style" not in fields:
+                button = InlineKeyboardButton.de_json({**fields, "style": color}, None)
+            buttons.append(button)
+        styled_rows.append(buttons)
+    return InlineKeyboardMarkup(styled_rows)
+
+
 def admin_menu() -> ReplyKeyboardMarkup:
     keyboard = [
         ["📦 Products", "📥 Stock"],
@@ -6583,7 +6624,11 @@ def admin_menu() -> ReplyKeyboardMarkup:
         ["📢 Broadcast"],
         ["🚪 Exit Admin"],
     ]
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(label, api_kwargs={"style": admin_button_style(label)}) for label in row]
+         for row in keyboard],
+        resize_keyboard=True,
+    )
 
 
 def seller_api_server_effective_status_text() -> str:
@@ -6613,7 +6658,7 @@ def seller_api_server_keyboard() -> InlineKeyboardMarkup:
         if seller_api_server_settings.get("enabled", True) else
         "✅ Enable Seller API"
     )
-    return InlineKeyboardMarkup([
+    return styled_admin_keyboard([
         [InlineKeyboardButton(toggle_text, callback_data="reseller_api_toggle")],
         [InlineKeyboardButton("👥 API Clients", callback_data="reseller_api_clients")],
         [InlineKeyboardButton("➕ Add Client", callback_data="reseller_api_add_client")],
@@ -7230,7 +7275,7 @@ def seller_api_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("ℹ️ Provider Setup Guide", callback_data="seller_api_provider_guide")],
         [InlineKeyboardButton("⬅️ Back", callback_data="seller_api_back")],
     ])
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def seller_api_provider_keyboard() -> InlineKeyboardMarkup:
@@ -8790,7 +8835,7 @@ def dashboard_emoji_admin_keyboard() -> InlineKeyboardMarkup:
         ])
     rows.append([InlineKeyboardButton("🧹 Clear Header Emoji", callback_data="dashboard_header_emoji_clear")])
     rows.append([InlineKeyboardButton("⬅️ Back", callback_data="dashboard_emoji_back")])
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def dashboard_emoji_clear_keyboard() -> InlineKeyboardMarkup:
@@ -9034,7 +9079,7 @@ def admin_products_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🗑 Delete Product", callback_data="admin_delete_product_menu")],
         [InlineKeyboardButton("⬅️ Close", callback_data="admin_products_close")],
     ]
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def bulk_pricing_admin_keyboard(product_id: str) -> InlineKeyboardMarkup:
@@ -9385,7 +9430,7 @@ def bulk_pricing_clear_confirm_keyboard() -> InlineKeyboardMarkup:
 
 
 def admin_categories_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+    return styled_admin_keyboard([
         [InlineKeyboardButton("➕ Add Category", callback_data="category_add")],
         [InlineKeyboardButton("📋 View Categories", callback_data="category_view")],
         [InlineKeyboardButton("✏️ Rename Category", callback_data="category_rename_menu")],
@@ -9451,7 +9496,7 @@ def admin_stock_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🔢 Set Display Stock", callback_data="stock_set_display_menu")],
         [InlineKeyboardButton("⬅️ Close", callback_data="stock_close")],
     ]
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def admin_promo_keyboard() -> InlineKeyboardMarkup:
@@ -9462,7 +9507,7 @@ def admin_promo_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🗑 Delete Promo", callback_data="promo_delete_menu")],
         [InlineKeyboardButton("⬅️ Close", callback_data="promo_close")],
     ]
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def admin_orders_keyboard() -> InlineKeyboardMarkup:
@@ -9475,7 +9520,7 @@ def admin_orders_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("☑️ Confirm / Reject Manual", callback_data="orders_manual_pick_menu")],
         [InlineKeyboardButton("⬅️ Close", callback_data="orders_close")],
     ]
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def deposits_admin_keyboard() -> InlineKeyboardMarkup:
@@ -9486,17 +9531,22 @@ def deposits_admin_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("☑️ Confirm / Reject Deposit", callback_data="deposits_pick_menu")],
         [InlineKeyboardButton("⬅️ Close", callback_data="deposits_close")],
     ]
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def users_admin_keyboard() -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("📊 View Summary", callback_data="users_summary")],
         [InlineKeyboardButton("👥 User Details", callback_data="users_details_0")],
+        [InlineKeyboardButton("🔎 Search Customer", callback_data="ops:search"),
+         InlineKeyboardButton("👥 All Customers", callback_data="ops:list:0")],
+        [InlineKeyboardButton("🕒 Recent Customers", callback_data="ops:recent:0")],
+        [InlineKeyboardButton("📦 Recent Orders", callback_data="ops:orders:0"),
+         InlineKeyboardButton("💳 Recent Deposits", callback_data="ops:deposits:0")],
         [InlineKeyboardButton("🔎 Search User ID", callback_data="users_search")],
         [InlineKeyboardButton("⬅️ Close", callback_data="users_close")],
     ]
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def user_balance_admin_keyboard() -> InlineKeyboardMarkup:
@@ -9508,7 +9558,7 @@ def user_balance_admin_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🔎 Check User Balance", callback_data="balance_check")],
         [InlineKeyboardButton("⬅️ Close", callback_data="balance_close")],
     ]
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def gold_vip_admin_keyboard() -> InlineKeyboardMarkup:
@@ -9525,7 +9575,7 @@ def gold_vip_admin_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("📦 VIP Price List", callback_data="vip_price_list")],
         [InlineKeyboardButton("⬅️ Close", callback_data="vip_close")],
     ]
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def gold_vip_product_select_keyboard(prefix: str) -> InlineKeyboardMarkup:
@@ -9552,11 +9602,11 @@ def users_details_keyboard(page: int, total_pages: int) -> InlineKeyboardMarkup:
     if nav:
         rows.append(nav)
     rows.append([InlineKeyboardButton("⬅️ Back", callback_data="users_summary")])
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def admin_cancel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="admin_cancel_flow")]])
+    return styled_admin_keyboard([[InlineKeyboardButton("❌ Cancel", callback_data="admin_cancel_flow")]])
 
 
 def admin_confirm_add_product_keyboard() -> InlineKeyboardMarkup:
@@ -9677,7 +9727,7 @@ def manual_order_fulfillment_keyboard(order: dict, status_filter: str, page: int
         rows.append([InlineKeyboardButton("✅ Mark Delivered", callback_data=f"manual_fulfill_delivered_{order['id']}")])
         rows.append([InlineKeyboardButton("❌ Cancel Order & Auto Refund", callback_data=f"manual_fulfill_cancel_{order['id']}")])
     rows.append([InlineKeyboardButton("⬅️ Back", callback_data=f"manual_fulfill_list_{status_filter}_{page}")])
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def delivery_type_keyboard(prefix: str, back_callback: str = "admin_products_back") -> InlineKeyboardMarkup:
@@ -9711,7 +9761,7 @@ def manual_purchase_success_keyboard(user_id: int = None, order: dict = None) ->
 
 
 def sales_reports_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+    return styled_admin_keyboard([
         [InlineKeyboardButton("📅 Today Report", callback_data="sales_report_today")],
         [InlineKeyboardButton("📅 Yesterday Report", callback_data="sales_report_yesterday")],
         [InlineKeyboardButton("🗓 Pick Date", callback_data="sales_report_pick_date")],
@@ -9778,7 +9828,7 @@ def admin_confirm_keyboard(confirm_callback: str, confirm_text: str = "✅ Confi
         [InlineKeyboardButton(confirm_text, callback_data=confirm_callback)],
         [InlineKeyboardButton("❌ Cancel", callback_data="admin_cancel_flow")],
     ]
-    return InlineKeyboardMarkup(rows)
+    return styled_admin_keyboard(rows)
 
 
 def broadcast_confirm_keyboard() -> InlineKeyboardMarkup:
@@ -9991,6 +10041,398 @@ async def edit_user_dashboard_panel(
                     "User dashboard fallback failed; trying next fallback: "
                     f"{type(fallback_error).__name__}: {fallback_error}"
                 )
+
+
+def private_customer_admin(update):
+    user = getattr(update, "effective_user", None)
+    chat = getattr(update, "effective_chat", None)
+    return bool(user and chat and getattr(chat, "type", None) == "private"
+                and chat.id == user.id and is_admin(user.id))
+
+
+def ops_button(label, route):
+    return InlineKeyboardButton(label, callback_data=f"ops:{route}")
+
+
+def order_review_keyboard(order):
+    order_id = order["id"]
+    return styled_admin_keyboard([
+        [ops_button("🔍 Check Order", f"order:{order_id}"),
+         ops_button("👤 Customer Profile", f"profile:{order['user_id']}")],
+        [ops_button("✅ Problem Solved", f"review:{order_id}:any")],
+        [ops_button("↩️ Refund Sent", f"review:{order_id}:refund"),
+         ops_button("📦 Account Sent", f"review:{order_id}:delivery")],
+    ])
+
+
+def customer_admin_invoices():
+    return [*CRYPTOMUS_PAYMENTS.values(), *NOWPAYMENTS_PAYMENTS.values()]
+
+
+def onchain_customer_entries(term):
+    # Sender addresses are lookup hints. The invoice relationship comes from the
+    # stored matched transfer, and no balances or invoice records are updated.
+    with oc_review.store.conn() as conn:
+        conn.execute("SET TRANSACTION READ ONLY")
+        records = conn.execute(
+            """SELECT i.id, i.user_id, i.status, t.txid, t.from_address
+               FROM onchain_invoices i
+               LEFT JOIN onchain_transfers t ON t.uid=i.matched_transfer_uid
+               WHERE i.purpose='customer' AND
+                     (i.id::text=%s OR t.txid=%s OR t.from_address=%s)
+               ORDER BY i.id DESC LIMIT 100""",
+            (term, term, term),
+        ).fetchall()
+    return [(r["user_id"], f"👤 Customer #{r['user_id']}",
+             f"<b>On-chain invoice #{escape_html(r['id'])}</b> · {escape_html(r['status'])}\n"
+             + customer_admin.display_refs(r, limit=2))
+            for r in records]
+
+
+def customer_admin_page(kind, page, term="", customer_id=None):
+    rows, bodies = [], []
+    users = set(all_users) | set(user_profiles)
+    if kind == "matches":
+        ids = customer_admin.customer_ids(term, user_profiles, users, all_orders, all_transactions,
+                                          customer_admin_invoices())
+        entries = [(uid, customer_admin.label(user_profiles.get(uid, {}), uid), "") for uid in ids]
+        if term and ONCHAIN_AVAILABLE and USE_DATABASE:
+            try:
+                entries.extend(onchain_customer_entries(term))
+            except Exception as exc:
+                print(f"Read-only customer payment lookup unavailable: {type(exc).__name__}")
+                bodies.append("On-chain payment lookup is temporarily unavailable.")
+        if not entries and term:
+            for invoice in customer_admin_invoices():
+                if any(customer_admin.reference_matches(term, key, ref) for key, ref in customer_admin.references(invoice)):
+                    bodies.append("Unlinked payment. Verify the invoice in the provider dashboard and locate its original bot order before any wallet action.")
+                    bodies.append(customer_admin.display_refs(invoice))
+                    break
+    elif kind in {"list", "recent"}:
+        ids = sorted(users, reverse=True)
+        if kind == "recent":
+            ids.sort(key=lambda uid: str(user_profiles.get(uid, {}).get("first_seen_at") or ""), reverse=True)
+        entries = [(uid, customer_admin.label(user_profiles.get(uid, {}), uid), "") for uid in ids]
+    else:
+        source = all_orders if kind == "orders" else all_transactions
+        entries = []
+        for record in reversed(source):
+            uid = record.get("user_id")
+            if customer_id is not None and uid != customer_id:
+                continue
+            if kind == "deposits" and str(record.get("type", "")).casefold() != "deposit":
+                continue
+            amount = record.get("total", record.get("amount", 0))
+            date = format_dt(record.get("created_at"))
+            label = str(record.get("product") or record.get("type") or "Order")[:65]
+            detail = (f"<b>#{escape_html(record.get('id'))} {escape_html(label)}</b> · {format_money(amount)}"
+                      f"\n{escape_html(record.get('status', 'N/A'))} · {escape_html(date)}")
+            refs = customer_admin.display_refs(record, limit=2)
+            supplier_status = record.get("seller_status") or record.get("failure_category")
+            if kind == "orders" and supplier_status:
+                detail += f"\nSupplier: {escape_html(str(supplier_status)[:80])}"
+            entries.append((uid, f"👤 Customer #{uid}" if uid in users else "",
+                            detail + ("\n" + refs if refs else "")))
+    page_size = 4
+    page = min(page, max(0, (len(entries) - 1) // page_size))
+    for uid, name, detail in entries[page * page_size:(page + 1) * page_size]:
+        if detail:
+            bodies.append(detail)
+        if uid in users:
+            rows.append([ops_button(name[:48], f"profile:{uid}")])
+    suffix = f":{customer_id}" if customer_id is not None else ""
+    nav = []
+    if page:
+        nav.append(ops_button("⬅️ Previous", f"{kind}:{page-1}{suffix}"))
+    if (page + 1) * page_size < len(entries):
+        nav.append(ops_button("Next ➡️", f"{kind}:{page+1}{suffix}"))
+    if nav:
+        rows.append(nav)
+    rows.append([ops_button("⬅️ Profile", f"profile:{customer_id}") if customer_id is not None
+                 else ops_button("🔎 Search Customer", "search")])
+    return f"<b>{kind.title()}</b> · {len(entries)}\n\n" + "\n\n".join(bodies), InlineKeyboardMarkup(rows)
+
+
+def recorded_order_evidence(order):
+    return customer_admin.order_evidence(
+        order, user_transactions.get(order["user_id"], ()), jero_orders.values(), wallet_usd,
+    )
+
+
+ORDER_REVIEW_LABELS = {"resolved": "Problem solved", "refund": "Refund sent", "delivery": "Account sent"}
+
+
+async def send_admin_financial_notice(bot, customer_id, kind, text, *, order_id=None, reply_markup=None,
+                                      report_outcome=False):
+    try:
+        await bot.send_message(customer_id, text, parse_mode="HTML", reply_markup=reply_markup)
+    except Exception as exc:
+        print(f"Customer financial notice failed: kind={kind} customer_id={customer_id} "
+              f"order_id={order_id} error={type(exc).__name__}")
+        if not report_outcome:
+            return False
+        status = "Failed" if isinstance(exc, (BadRequest, Forbidden, RetryAfter)) else "Unconfirmed"
+        if isinstance(exc, TelegramError):
+            detail = re.sub(r"https?://\S+|[0-9]+:[A-Za-z0-9_-]{15,}", "[redacted]", str(exc))
+            return status, f"{type(exc).__name__}: {detail[:240]}"
+        return status, type(exc).__name__
+    return ("Telegram Accepted", "") if report_outcome else True
+
+
+def admin_balance_notice(old_balance, new_balance):
+    change = new_balance - old_balance
+    if change > 0:
+        heading, label = "💰 WALLET BALANCE ADDED", "Amount credited"
+        closing = "Your wallet is ready to use. Thank you for choosing Supreme Leader Shop!"
+    else:
+        heading, label = "💸 WALLET BALANCE ADJUSTED", "Amount deducted"
+        closing = f"Questions about this adjustment? Contact {escape_html(SUPPORT_USERNAME)}."
+    return (
+        f"<b>{heading}</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+        f"<b>{label}:</b> {format_money(abs(change))}\n"
+        f"<b>Previous balance:</b> {format_money(old_balance)}\n"
+        f"<b>Updated balance:</b> {format_money(new_balance)}\n\n{closing}"
+    )
+
+
+def admin_wallet_confirmation(customer_id, admin, transaction, old_balance, new_balance, outcome):
+    profile = user_profiles.get(customer_id, {})
+    customer = escape_html(customer_admin.label(profile, customer_id))
+    username = str(profile.get("username") or "").strip().lstrip("@")
+    admin_name = " ".join(str(getattr(admin, key, "") or "") for key in ("first_name", "last_name")).strip()
+    admin_username = str(getattr(admin, "username", "") or "").strip().lstrip("@")
+    admin_label = f"{escape_html(admin_name or 'Admin')}"
+    if admin_username:
+        admin_label += f" · @{escape_html(admin_username)}"
+    admin_label += f" · <code>{admin.id}</code>"
+
+    change = new_balance - old_balance
+    action = "Add Balance" if change > 0 else "Minus Balance"
+    reason = (transaction.get("meta") or {}).get("reason") or "N/A"
+    reference = transaction.get("id")
+    reference_line = f"\n<b>Transaction reference:</b> <code>#{escape_html(reference)}</code>" if reference is not None else ""
+    status, error = outcome
+    status_icon = "✅" if status == "Telegram Accepted" else "🔴"
+    error_line = f"\n<b>Telegram error:</b> {escape_html(error)}" if error else ""
+    return (
+        "🟢 <b>WALLET ADJUSTMENT SAVED</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+        f"👤 <b>Customer:</b> {customer}\n"
+        f"🔗 <b>Username:</b> {escape_html('@' + username) if username else 'N/A'}\n"
+        f"🆔 <b>Telegram ID:</b> <code>{customer_id}</code>\n\n"
+        f"💰 <b>Action:</b> {action}\n"
+        f"<b>Amount {'added' if change > 0 else 'deducted'}:</b> {format_money(abs(change))}\n"
+        f"<b>Previous balance:</b> {format_money(old_balance)}\n"
+        f"<b>New balance:</b> {format_money(new_balance)}\n\n"
+        f"📝 <b>Admin reason:</b> {escape_html(reason)}\n"
+        f"🕒 <b>Transaction time:</b> {escape_html(format_dt(transaction.get('created_at')))}\n"
+        f"🛡 <b>Admin:</b> {admin_label}{reference_line}\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"{status_icon} <b>Customer notification:</b> {status}{error_line}"
+    )
+
+
+def admin_wallet_confirmation_keyboard(customer_id):
+    return styled_admin_keyboard([
+        [ops_button("👤 Customer Profile", f"profile:{customer_id}"),
+         ops_button("📒 Balance History", f"ledger:0:{customer_id}")],
+        *user_balance_admin_keyboard().inline_keyboard,
+    ])
+
+
+def resolve_reviewed_order(order, admin_id, kind, *, customer_id, amount=None):
+    if not is_admin(admin_id) or kind not in ORDER_REVIEW_LABELS:
+        return False
+    with jero_order_lock, topup_credit_lock:
+        if order.get("admin_resolution") or order.get("user_id") != customer_id:
+            return False
+        if kind == "refund":
+            try:
+                if amount is None or amount <= 0 or wallet_usd(order.get("total")) != amount:
+                    return False
+            except ValueError:
+                return False
+        if kind in {"refund", "delivery"}:
+            if order.get("status") == "Paid - Awaiting Delivery" and customer_id in api_purchase_in_progress:
+                return False
+            if any(str(record.get("order_id")) == str(order["id"]) and record.get("delivery_state") == "sending"
+                   for record in jero_orders.values()):
+                return False
+        resolution = {"kind": kind, "source": "admin_attested", "order_id": order["id"],
+                      "customer_id": customer_id, "admin_id": admin_id, "at": now_dt()}
+        if kind == "refund":
+            resolution["amount"] = str(amount)
+        order["admin_resolution"] = resolution
+        try:
+            save_bot_state_strict()
+        except Exception:
+            order.pop("admin_resolution", None)
+            return False
+        return True
+
+
+def order_review_details(order):
+    evidence = recorded_order_evidence(order)
+    resolution = order.get("admin_resolution") or {}
+    delivery = order.get("delivery_status") or ("Confirmed" if "delivery" in evidence else
+                                                 "Needs review" if order.get("delivery_review_required") else "N/A")
+    refund = evidence.get("refund") or order.get("refund_transaction_reference") or "None recorded"
+    provider = order.get("provider_id")
+    supplier = seller_api_provider_name(provider) if provider else "N/A"
+    resolution_text = ORDER_REVIEW_LABELS.get(resolution.get("kind"), "Open")
+    if resolution.get("source") == "admin_attested":
+        resolution_text = {
+            "refund": f"Closed — admin-reported manual refund ({format_money(resolution.get('amount', 0))})",
+            "delivery": "Closed — admin-reported manual delivery",
+            "resolved": "Closed by an admin",
+        }.get(resolution.get("kind"), resolution_text)
+    if resolution.get("reason"):
+        resolution_text += f" — {resolution['reason']}"
+    if resolution.get("evidence"):
+        resolution_text += f" (reference: {resolution['evidence']})"
+    return (
+        f"<b>Order #{order['id']}</b>\n"
+        f"Product: {escape_html(order.get('product') or 'N/A')}\n"
+        f"Status: {escape_html(order.get('status') or 'N/A')}\n"
+        f"Payment: {escape_html(order.get('payment_type') or 'N/A')} · {format_money(order.get('total', 0))}\n"
+        f"Supplier: {escape_html(supplier)}\n"
+        f"Supplier status: {escape_html(order.get('seller_status') or 'N/A')}\n"
+        f"Error: {escape_html(order.get('failure_category') or 'N/A')}\n"
+        f"Delivery: {escape_html(delivery)}\n"
+        f"Refund reference: {escape_html(refund)}\n"
+        f"Review: {escape_html(resolution_text)}\n{customer_admin.display_refs(order)}"
+    )
+
+
+async def start_order_review_action(query, context, order, action):
+    kind = {"any": "resolved", "refund": "refund", "delivery": "delivery"}.get(action)
+    if kind is None:
+        await send_inline_from_callback(query, "Unknown review action.")
+        return
+    if order.get("admin_resolution"):
+        await send_inline_from_callback(query, "This review is already closed.", order_review_keyboard(order))
+        return
+
+    order_id, uid = order["id"], order["user_id"]
+    customer = escape_html(customer_admin.label(user_profiles.get(uid, {}), uid))
+    amount = None
+    if kind == "refund":
+        try:
+            amount = wallet_usd(order.get("total"))
+        except ValueError:
+            amount = None
+        if amount is None or amount <= 0:
+            await send_inline_from_callback(query, "The original refund amount could not be established. Check the order first.")
+            return
+        body = (
+            "↩️ <b>CONFIRM MANUAL REFUND</b>\n\n"
+            f"<b>Order:</b> #{order_id}\n<b>Customer:</b> {customer}\n<b>Amount:</b> {format_money(amount)}\n\n"
+            "Have you already refunded this customer?"
+        )
+        confirm = "✅ Yes, Refund Sent"
+    elif kind == "delivery":
+        product = escape_html(order.get("product") or "N/A")
+        body = (
+            "📦 <b>CONFIRM MANUAL DELIVERY</b>\n\n"
+            f"<b>Order:</b> #{order_id}\n<b>Customer:</b> {customer}\n<b>Product:</b> {product}\n\n"
+            "Have you already manually delivered the purchased account?"
+        )
+        confirm = "✅ Yes, Account Sent"
+    else:
+        body = f"✅ <b>CLOSE ORDER REVIEW</b>\n\nAre you sure you want to close the review for Order #{order_id}?"
+        confirm = "✅ Confirm Resolved"
+
+    nonce = secrets.token_urlsafe(10)
+    context.user_data["ops_pending_resolution"] = (nonce, order_id, uid, kind, amount, time.monotonic() + 300)
+    keyboard = styled_admin_keyboard([[ops_button(confirm, f"confirm:{nonce}"),
+                                      ops_button("❌ Cancel", f"order:{order_id}")]])
+    await send_inline_from_callback(query, body, keyboard)
+
+
+async def handle_customer_admin(update, context, parts):
+    query = update.callback_query
+    if not private_customer_admin(update):
+        await query.answer("Admin access is restricted.", show_alert=True)
+        return
+    await query.answer()
+    verb = parts[1]
+    admin_id = update.effective_user.id
+    context.user_data.pop("ops_search_input", None)
+    if verb != "confirm":
+        context.user_data.pop("ops_pending_resolution", None)
+    if verb == "search":
+        context.user_data["ops_search_input"] = True
+        await send_inline_from_callback(query, "Send a name, username, Telegram ID, order ID or recorded payment reference.")
+        return
+    if len(parts) in {3, 4} and all(p.isascii() and p.isdigit() and len(p) <= 19 for p in parts[2:]) and verb in {
+        "matches", "list", "recent", "orders", "deposits", "ledger",
+    }:
+        body, keyboard = customer_admin_page(verb, int(parts[2]), context.user_data.get("ops_search_term", ""),
+                                             int(parts[3]) if len(parts) == 4 else None)
+        await send_inline_from_callback(query, body, keyboard)
+        return
+    if len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 19:
+        uid = int(parts[2])
+        if verb in {"profile", "add", "minus"} and (uid in all_users or uid in user_profiles):
+            if verb != "profile":
+                enter_admin_mode(admin_id)
+                admin_temp[admin_id].update(balance_action=verb, target_user_id=uid)
+                user_state[admin_id] = {"step": "balance_amount_input"}
+                await send_inline_from_callback(query, f"Send the USD amount for customer <code>{uid}</code>.", admin_cancel_keyboard())
+                return
+            profile = user_profiles.get(uid, {})
+            username = str(profile.get("username") or "").lstrip("@")
+            orders = [order for order in all_orders if order.get("user_id") == uid]
+            statuses = ", ".join(f"{escape_html(status)}: {sum(o.get('status') == status for o in orders)}"
+                                 for status in sorted({o.get('status') for o in orders if isinstance(o.get('status'), str)}))
+            body = (
+                f"<b>Customer:</b> {escape_html(customer_admin.label(profile, uid))}\n"
+                f"<b>Username:</b> {escape_html('@' + username if username else 'N/A')}\n"
+                f"<b>User ID:</b> <code>{uid}</code>\n<b>Registered:</b> {escape_html(format_dt(profile.get('first_seen_at')))}\n"
+                f"<b>Wallet:</b> {format_money(user_wallet.get(uid, 0))}\n"
+                f"<b>Total deposits:</b> {format_money(get_user_total_deposit(uid))}\n"
+                f"<b>Orders:</b> {statuses or 'None'}"
+            )
+            keyboard = InlineKeyboardMarkup([
+                [ops_button("➕ Add Balance", f"add:{uid}"), ops_button("➖ Minus Balance", f"minus:{uid}")],
+                [ops_button("📒 Balance History", f"ledger:0:{uid}"), ops_button("💳 Deposits", f"deposits:0:{uid}")],
+                [ops_button("📦 Orders", f"orders:0:{uid}"), ops_button("🔎 Search Customer", "search")],
+            ])
+            await send_inline_from_callback(query, body, keyboard)
+            return
+    if verb == "confirm" and len(parts) == 3:
+        pending = context.user_data.get("ops_pending_resolution")
+        if pending and pending[0] == parts[2]:
+            _, order_id, customer_id, kind, amount, expires = context.user_data.pop("ops_pending_resolution")
+            order = next((item for item in all_orders if item.get("id") == order_id), None)
+            if time.monotonic() <= expires and order and resolve_reviewed_order(
+                order, admin_id, kind, customer_id=customer_id, amount=amount,
+            ):
+                if kind == "refund":
+                    await send_admin_financial_notice(
+                        context.bot, customer_id, "manual_refund_attestation",
+                        "↩️ <b>REFUND UPDATE</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+                        f"<b>Order:</b> #{order_id}\n<b>Refund amount:</b> {format_money(amount)}\n"
+                        "<b>Status:</b> Admin-confirmed manual refund\n\n"
+                        "Our admin has confirmed that your refund was sent.\n\n"
+                        f"If you have not received it, contact {escape_html(SUPPORT_USERNAME)}.",
+                        order_id=order_id,
+                    )
+                await send_inline_from_callback(query, "Resolution recorded. No money or delivery was changed.",
+                                                order_review_keyboard(order))
+                return
+            await send_inline_from_callback(query, "Resolution could not be recorded. Check the existing review and try again.")
+            return
+        await send_inline_from_callback(query, "Confirmation expired or was already used.")
+        return
+    if verb in {"order", "review"} and len(parts) >= 3 and parts[2].isascii() and parts[2].isdigit():
+        order = next((item for item in all_orders if str(item.get("id")) == parts[2]), None)
+        if order and verb == "order" and len(parts) == 3:
+            await send_inline_from_callback(query, order_review_details(order), order_review_keyboard(order))
+            return
+        if order and verb == "review" and len(parts) == 4:
+            await start_order_review_action(query, context, order, parts[3])
+            return
+    await send_inline_from_callback(query, "This screen is no longer available.", users_admin_keyboard())
 
 
 async def send_admin_main_text(update: Update, text: str):
@@ -10366,7 +10808,9 @@ def render_user_order_details(user_id: int, order_id) -> str:
     )
     delivered_items = order.get("delivered_items")
     delivered_lines = []
-    if isinstance(delivered_items, list):
+    held_for_delivery = (order.get("delivery_review_required")
+                         or order.get("status") == "Paid - Awaiting Delivery")
+    if isinstance(delivered_items, list) and not held_for_delivery:
         delivered_lines = [
             f"<code>{escape_html(item)}</code>"
             for item in delivered_items
@@ -11903,10 +12347,24 @@ def ordered_category_product_rows(category_id: str, user_id: int = None, styled:
     return rows
 
 
+def displayed_supplier_stock(mapping):
+    stock = api_shop_mapping_stock(mapping)
+    if stock == 0:
+        return 0
+    status = get_seller_api_provider_status(mapping_provider_id(mapping))
+    last_run = status.get("last_run_at")
+    last_success = status.get("last_success_at")
+    if last_run and status.get("last_error") and (not last_success or last_run > last_success):
+        return None
+    if mapping.get("api_stock_known") is False:
+        return None
+    return stock
+
+
 def render_api_shop_product_details(mapping: dict, user_id: int = None) -> str:
     name = localized_api_product_name(mapping, user_id)
     selling_price = _buyer_api_numeric_value(mapping.get("selling_price"))
-    stock = _buyer_api_numeric_value(mapping.get("last_stock"))
+    stock = displayed_supplier_stock(mapping)
     details_text = api_shop_mapping_details_html(mapping, user_id)
     if stock is None:
         stock_text = "N/A"
@@ -12011,8 +12469,8 @@ def api_shop_quantity_keyboard(mapping: dict, styled: bool = True, user_id: int 
 
 
 def render_api_shop_quantity_prompt(mapping: dict, user_id: int = None) -> str:
-    stock = api_shop_mapping_stock(mapping)
-    stock_text = str(stock) if stock is not None else t(user_id, "available")
+    stock = displayed_supplier_stock(mapping)
+    stock_text = str(stock) if stock is not None else "N/A"
     return (
         f"🛒 <b>{t(user_id, 'select_quantity')}</b>\n\n"
         f"<b>{t(user_id, 'product')}:</b> {escape_html(localized_api_product_name(mapping, user_id))}\n"
@@ -12703,104 +13161,27 @@ async def notify_admin_api_purchase_failure(
     customer_emails: list = None,
     activation_results: list = None,
 ):
-    category = api_purchase_failure_category(error)
-    category_labels = {
-        "insufficient_seller_balance": "insufficient seller balance",
-        "out_of_stock": "out of stock",
-        "product_unavailable": "product unavailable",
-        "not_sent": "purchase not sent",
-        "timeout": "timeout",
-        "http_error": "HTTP error",
-        "invalid_response": "invalid response",
-        "empty_delivery": "empty delivery",
-        "parse_missing_delivery": "parse missing delivery",
-        "config": "configuration error",
-        "unknown": "unknown",
-    }
-    reason_summaries = {
-        "insufficient_seller_balance": "Automatic fulfillment reported a balance-related issue.",
-        "out_of_stock": "Automatic fulfillment reported that stock was unavailable.",
-        "product_unavailable": "Automatic fulfillment reported that the product was unavailable.",
-        "not_sent": "The purchase connection was unavailable; this request was not sent.",
-        "timeout": "Automatic fulfillment timed out before a confirmed delivery response.",
-        "http_error": "Automatic fulfillment returned a network or HTTP error.",
-        "invalid_response": "Automatic fulfillment returned an invalid response.",
-        "empty_delivery": "Automatic fulfillment returned no deliverable items.",
-        "parse_missing_delivery": "Seller API created order but no delivery fields were recognized.",
-        "config": "Automatic fulfillment configuration is unavailable.",
-        "unknown": "Automatic fulfillment failed for an unknown reason.",
-    }
-    profile = get_user_profile(user_id)
-    username = str(profile.get("username") or "").strip().lstrip("@")
-    username_text = f"@{username}" if username else "N/A"
-    order_code = str(getattr(error, "order_code", "") or "").strip()
-    if category == "parse_missing_delivery" and not order_code:
-        reason_summaries[category] = "No recognized delivery fields were returned."
-    provider_id = mapping_provider_id(mapping)
-    customer_emails = [str(email) for email in (customer_emails or []) if str(email).strip()]
-    activation_results = activation_results or []
-    notes = []
-    if category == "insufficient_seller_balance":
-        notes.append("Possible seller API balance issue. Please recharge/check seller account.")
-    if category == "timeout":
-        notes.append("Timeout may be ambiguous because the purchase endpoint has no documented idempotency key.")
-    if category == "parse_missing_delivery" and order_code:
-        notes.append("Check seller panel order history for this API order ID.")
-    if api_mapping_requires_customer_email(mapping):
-        if order_code:
-            notes.append("Activation order was submitted and may require seller-side completion/manual check.")
-        else:
-            notes.append("Activation purchase requires manual review before delivery.")
+    profile = user_profiles.get(user_id, {})
+    username = str(profile.get("username") or "").lstrip("@")
+    category = ("Telegram delivery could not be confirmed"
+                if getattr(error, "category", "") == "delivery_unconfirmed"
+                else api_purchase_failure_category(error).replace("_", " "))
     text = (
-        "🚨 <b>API ORDER NEEDS SUPPORT</b>\n\n"
-        f"<b>Provider:</b> {escape_html(seller_api_provider_name(provider_id))} "
-        f"(<code>{escape_html(provider_id)}</code>)\n"
-        f"<b>User ID:</b> <code>{user_id}</code>\n"
-        f"<b>Username:</b> {escape_html(username_text)}\n"
-        f"<b>Order ID:</b> <code>{escape_html(order.get('id') or 'N/A')}</code>\n"
+        "🚨 <b>ORDER DELIVERY ERROR</b>\n\n"
+        f"<b>Order:</b> #{order['id']}\n"
+        f"<b>Customer:</b> {escape_html(customer_admin.label(profile, user_id))}\n"
+        f"<b>Username:</b> {escape_html('@' + username if username else 'N/A')}\n"
         f"<b>Product:</b> {escape_html(api_mapping_display_name(mapping))}\n"
-        f"<b>API product ID:</b> <code>{escape_html(mapping.get('api_product_id') or 'N/A')}</code>\n"
-        f"<b>Quantity:</b> {quantity}\n"
-        f"<b>Customer emails ({len(customer_emails)}):</b> "
-        f"{escape_html(', '.join(customer_emails) or 'N/A')}\n"
-        f"<b>User unit price:</b> {format_money(unit_price)}\n"
-        f"<b>Total paid:</b> {format_money(total)}\n"
-        f"<b>Failure category:</b> {escape_html(category_labels[category])}\n"
-        f"<b>Seller order code:</b> <code>{escape_html(order_code or 'N/A')}</code>\n"
-        f"<b>Reason summary:</b> {escape_html(reason_summaries[category])}\n"
-        "<b>Action needed:</b> deliver manually or refund."
+        f"<b>Supplier:</b> {escape_html(seller_api_provider_name(mapping_provider_id(mapping)))}\n"
+        f"<b>Payment:</b> {format_money(total)}\n"
+        f"<b>Reason:</b> {escape_html(category)}\n"
+        "<b>Status:</b> Needs Review"
     )
-    if notes:
-        text += "\n\n" + "\n".join(escape_html(note) for note in notes)
-    if activation_results:
-        completed_count = sum(result.get("status") == "completed" for result in activation_results)
-        text += (
-            "\n\n<b>Activation requests:</b>\n"
-            f"Completed: {completed_count}\n"
-            f"Pending/failed: {len(activation_results) - completed_count}"
-        )
-        for result in activation_results:
-            status_label = "Completed" if result.get("status") == "completed" else "Needs review"
-            text += (
-                f"\n• {escape_html(result.get('email') or 'N/A')} — {status_label}"
-                f" — Order: <code>{escape_html(result.get('order_code') or 'N/A')}</code>"
-            )
-    safe_diagnostic = str(getattr(error, "safe_diagnostic", "") or "").strip()
-    if safe_diagnostic:
-        text += (
-            "\n\n<b>Safe response shape:</b>\n"
-            f"<pre>{escape_html(safe_diagnostic)}</pre>"
-        )
     for admin_id in ADMIN_IDS:
         try:
-            await bot.send_message(
-                chat_id=admin_id,
-                text=text,
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-            )
+            await bot.send_message(admin_id, text, parse_mode="HTML", reply_markup=order_review_keyboard(order))
         except Exception as exc:
-            print(f"Mapped purchase admin alert failed for admin_id={admin_id}: {type(exc).__name__}")
+            print(f"Mapped purchase admin alert failed: {type(exc).__name__}")
 
 
 async def notify_admin_api_purchase_success(
@@ -12932,23 +13313,24 @@ def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total
         return order, tx
 
 
-def release_unsent_wallet_purchase(user_id, total, order, tx):
-    with topup_credit_lock:
-        previous_balance = user_wallet[user_id]
-        records = [(user_transactions[user_id], tx), (all_transactions, tx),
-                   (user_orders[user_id], order), (all_orders, order)]
-        positions = [entries.index(record) for entries, record in records]
-        user_wallet[user_id] = float(wallet_balance_usd(user_id) + wallet_usd(total))
-        discard_wallet_records(user_id, tx, order)
-        try:
-            save_bot_state_strict()
-        except Exception as exc:
-            user_wallet[user_id] = previous_balance
-            for (entries, record), position in zip(records, positions):
-                entries.insert(position, record)
-            print(f"Mapped wallet release requires review: {type(exc).__name__}")
-            return False
-        return True
+def order_delivery_failed_text(order_id):
+    return (
+        "❌ <b>Order Delivery Failed</b>\n\n"
+        "Your order could not be completed.\n\n"
+        "Please contact our support team for assistance.\n\n"
+        "Our admin will review your order and provide a refund or the purchased account.\n\n"
+        f"<b>Order ID:</b> <code>{escape_html(order_id)}</code>"
+    )
+
+
+async def notify_customer_delivery_failed(bot, user_id, order_id):
+    try:
+        await bot.send_message(
+            user_id, order_delivery_failed_text(order_id),
+            reply_markup=api_purchase_failure_keyboard(user_id), parse_mode="HTML",
+        )
+    except Exception as exc:
+        print(f"Order delivery review notification failed: {type(exc).__name__}")
 
 
 async def handle_api_purchase_failure(
@@ -12968,6 +13350,7 @@ async def handle_api_purchase_failure(
     order_code = str(getattr(error, "order_code", "") or "").strip()
     order, tx = reservation
     order["failure_category"] = category
+    order["delivery_review_required"] = True
     order["updated_at"] = now_dt()
     if order_code:
         order.update(payment_reference=order_code, seller_order_code=order_code)
@@ -13011,23 +13394,7 @@ async def handle_api_purchase_failure(
         customer_emails,
         activation_results,
     )
-    pending_text = (
-        f"⚠️ {t(user_id, 'activation_processing')}"
-        if api_mapping_requires_customer_email(mapping)
-        else f"⚠️ {t(user_id, 'pending_review')}"
-    )
-    await context.bot.send_message(
-        user_id,
-        f"✅ <b>{t(user_id, 'payment_received')}</b>\n\n"
-        f"{pending_text}\n\n"
-        f"<b>{t(user_id, 'order_id')}:</b> <code>{order['id']}</code>\n"
-        f"<b>{t(user_id, 'product')}:</b> {escape_html(localized_api_product_name(mapping, user_id))}\n"
-        f"<b>{t(user_id, 'quantity')}:</b> {quantity}\n"
-        f"<b>{t(user_id, 'total_paid')}:</b> {format_money(total)}\n\n"
-        f"{t(user_id, 'please_contact_support')}",
-        reply_markup=api_purchase_failure_keyboard(user_id),
-        parse_mode="HTML",
-    )
+    await notify_customer_delivery_failed(context.bot, user_id, order["id"])
     return order
 
 
@@ -13156,17 +13523,6 @@ async def process_api_shop_purchase(
     if not provider or not provider.get("enabled") or not provider.get("configured"):
         await notify_unavailable_api_provider(context, user_id, mapping)
         return False
-    pending = next((order for order in all_orders
-                    if order.get("user_id") == user_id and order.get("status") == "pending_support"
-                    and order.get("product_type") == "api"
-                    and str(order.get("api_product_id")) == str(mapping.get("api_product_id"))
-                    and order.get("provider_id", provider_id) == provider_id), None)
-    if pending:
-        await context.bot.send_message(
-            user_id, f"⏳ Your earlier order #{pending['id']} is still under review. "
-                     "Please contact support before trying the same product again. No new charge was made.",
-            reply_markup=api_purchase_failure_keyboard(user_id))
-        return False
     validation_error = validate_api_shop_purchase(mapping, quantity, user_id)
     if validation_error:
         await context.bot.send_message(user_id, f"❌ {validation_error}")
@@ -13268,15 +13624,6 @@ async def process_api_shop_purchase(
                         "delivered_count": 0,
                     })
             if attempt_errors:
-                if (
-                    all(api_purchase_failure_category(error) in {"config", "not_sent"} for error in attempt_errors)
-                    and not delivered_items
-                ):
-                    if not release_unsent_wallet_purchase(user_id, total, order, tx):
-                        await context.bot.send_message(user_id, "Wallet reservation requires support review.")
-                        return False
-                    await notify_unavailable_api_provider(context, user_id, mapping)
-                    return False
                 await handle_api_purchase_failure(
                     context,
                     user_id,
@@ -13307,12 +13654,6 @@ async def process_api_shop_purchase(
                 )
             except BuyerAPIError as exc:
                 print(f"Mapped product purchase failed: category={api_purchase_failure_category(exc)}")
-                if api_purchase_failure_category(exc) in {"config", "not_sent"}:
-                    if not release_unsent_wallet_purchase(user_id, total, order, tx):
-                        await context.bot.send_message(user_id, "Wallet reservation requires support review.")
-                        return False
-                    await notify_unavailable_api_provider(context, user_id, mapping)
-                    return False
                 await handle_api_purchase_failure(
                     context, user_id, mapping, quantity, unit_price, total, exc, reservation
                 )
@@ -13333,7 +13674,7 @@ async def process_api_shop_purchase(
 
         delivered_items = result["accounts"]
         order_code = result.get("order_code", "")
-        order.update(status="Completed", delivered_items=snapshot_delivered_items(delivered_items), updated_at=now_dt())
+        order.update(status="Paid - Awaiting Delivery", delivered_items=snapshot_delivered_items(delivered_items), updated_at=now_dt())
         order.pop("failure_category", None)
         if order_code:
             order.update(payment_reference=order_code, seller_order_code=order_code)
@@ -13362,6 +13703,38 @@ async def process_api_shop_purchase(
                 mapping["last_stock"] = max(0, known_stock - quantity)
         save_bot_state_strict()
         update_user_profile(user_id)
+        user_state[user_id] = {"step": "main"}
+
+        lines = [
+            f"✅ <b>{t(user_id, 'order_completed')}:</b> {escape_html(localized_api_product_name(mapping, user_id))}",
+            f"<b>{t(user_id, 'quantity')}:</b> {quantity}",
+            f"<b>{t(user_id, 'total')}:</b> {format_money(total)}",
+            "",
+            f"🔐 <b>{t(user_id, 'account_details')}:</b>",
+            "",
+        ]
+        for item in delivered_items:
+            lines.append(f"<code>{escape_html(item)}</code>")
+        try:
+            await send_html_lines(context.bot, user_id, lines)
+        except Exception:
+            order.update(status="Paid - Delivery Needs Review", delivery_review_required=True, updated_at=now_dt())
+            try:
+                save_bot_state_strict()
+            except Exception as persist_error:
+                print(f"Mapped delivery review save failed: {type(persist_error).__name__}")
+            await notify_admin_api_purchase_failure(
+                context.bot, user_id, order, mapping, quantity, unit_price, total,
+                BuyerAPIError("Telegram delivery outcome unknown", "delivery_unconfirmed"),
+            )
+            await notify_customer_delivery_failed(context.bot, user_id, order["id"])
+            return False
+        order.update(status="Completed", telegram_delivery_confirmed_at=now_dt(), updated_at=now_dt())
+        try:
+            save_bot_state_strict()
+        except Exception as exc:
+            order.pop("telegram_delivery_confirmed_at", None)
+            print(f"Mapped delivery receipt save failed: {type(exc).__name__}")
         try:
             context.application.create_task(notify_admin_api_purchase_success(
                 context.bot,
@@ -13379,19 +13752,6 @@ async def process_api_shop_purchase(
         except Exception as exc:
             # Admin reporting must never change an already completed user purchase.
             print(f"Mapped purchase success notification scheduling failed: {type(exc).__name__}")
-        user_state[user_id] = {"step": "main"}
-
-        lines = [
-            f"✅ <b>{t(user_id, 'order_completed')}:</b> {escape_html(localized_api_product_name(mapping, user_id))}",
-            f"<b>{t(user_id, 'quantity')}:</b> {quantity}",
-            f"<b>{t(user_id, 'total')}:</b> {format_money(total)}",
-            "",
-            f"🔐 <b>{t(user_id, 'account_details')}:</b>",
-            "",
-        ]
-        for item in delivered_items:
-            lines.append(f"<code>{escape_html(item)}</code>")
-        await send_html_lines(context.bot, user_id, lines)
         await context.bot.send_message(
             user_id,
             f"✅ <b>{t(user_id, 'purchase_completed')}</b>\n\n"
@@ -13432,12 +13792,10 @@ JERO_DRAFT_TTL_SECONDS = 15 * 60
 JERO_SECRET_TTL_SECONDS = 20 * 60
 JERO_RECONCILE_INTERVAL_SECONDS = 60
 JERO_REVIEW_AFTER_SECONDS = 24 * 60 * 60
-JERO_MAX_RESENDS = 5
 JERO_AUTH_PAUSE_SECONDS = 10 * 60
 JERO_PENDING_STATES = {"reserved", "unknown", "processing"}
 JERO_TERMINAL_STATES = {"completed", "partial", "refunded", "failed", "needs_review"}
 JERO_DELIVERY_STATES = {"completed", "partial"}
-JERO_LOOKUP_NOT_FOUND_CODES = {"order_not_found", "not_found"}
 
 USER_TRANSLATIONS["en"].update({
     "jero_confirm_title": "Confirm your order",
@@ -13843,7 +14201,6 @@ def jero_reserve_order(user_id: int, mapping: dict, draft: dict) -> dict:
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "next_check_at": now + 30,
             "lookups": 0,
-            "resends": 0,
             "delivered": [],
             "delivery_sent": False,
             "delivery_attempts": 0,
@@ -13987,9 +14344,8 @@ def _jero_finalize(record: dict, result: dict) -> None:
         if not _jero_claim(record, "final"):
             _jero_mark_review(record, "Another bot instance already finalized this order.")
             return
-        _jero_refund(record, total, "supplier_refunded")
-        record["state"] = "refunded"
-        _jero_set_order_status(record, "Refunded", "Refunded")
+        record.update(state="failed", failure_code="supplier_refunded")
+        _jero_set_order_status(record, "Failed - Supplier Refunded", "Completed")
         return
 
     if status == jero_api.ORDER_STATUS_PARTIAL:
@@ -14006,11 +14362,10 @@ def _jero_finalize(record: dict, result: dict) -> None:
         if not _jero_claim(record, "final"):
             _jero_mark_review(record, "Another bot instance already finalized this order.")
             return
-        _jero_refund(record, unit_price * refunded_count, "supplier_partial_refund")
+        record["supplier_refunded_items"] = refunded_count
         record["state"] = "partial"
         record["delivered"] = delivered
         record["delivery_state"] = "ready"
-        record["refunded_items"] = refunded_count
         _jero_set_order_status(record, "Paid - Awaiting Delivery", "Completed")
         return
 
@@ -14030,7 +14385,7 @@ def jero_apply_result_sync(external_order_id: str, result: dict, source: str = "
             if (not mismatch and record.get("state") in {"failed", "refunded"}
                     and (result.get("charge_evidence") or result.get("delivered"))):
                 record["reconciliation_required"] = True
-                record["review_reason"] = "Supplier evidence conflicts with the recorded refund. Manual reconciliation required."
+                record["review_reason"] = "Supplier evidence conflicts with the recorded outcome. Manual reconciliation required."
                 save_bot_state_strict()
             return record
         reused_order = supplier_order_id and any(
@@ -14051,6 +14406,8 @@ def jero_apply_result_sync(external_order_id: str, result: dict, source: str = "
         record["reporting_version"] = 2
         record["updated_at"] = datetime.now().isoformat(timespec="seconds")
         status = result.get("status")
+        if record.get("state") == "unknown":
+            record["manual_delivery_required"] = True
         if status == jero_api.ORDER_STATUS_PROCESSING:
             record["state"] = "processing"
             _jero_set_order_status(record, "Processing")
@@ -14060,6 +14417,11 @@ def jero_apply_result_sync(external_order_id: str, result: dict, source: str = "
             jero_api.ORDER_STATUS_PARTIAL,
         }:
             _jero_finalize(record, result)
+            if record.get("manual_delivery_required") and record.get("state") in JERO_DELIVERY_STATES:
+                record["delivery_state"] = "review"
+                record["verified_supplier_status"] = status
+                _jero_mark_review(record, "Supplier outcome verified after a delivery failure. Admin delivery review required.")
+                _jero_set_order_status(record, "Paid - Delivery Needs Review", "Completed")
         else:
             if record.get("supplier_order_id") and int(result.get("unrecognized_count", 0) or 0):
                 _jero_mark_review(record, "Supplier order exists but its items were not recognized.")
@@ -14074,7 +14436,7 @@ def jero_apply_result_sync(external_order_id: str, result: dict, source: str = "
 
 
 def jero_settle_rejected_sync(external_order_id: str, exc) -> dict:
-    """The supplier rejected the order as a whole: refund the customer once."""
+    """Record the failed accepted order while retaining its wallet debit."""
     with jero_order_lock, topup_credit_lock:
         record = jero_orders.get(external_order_id)
         if record is None or record.get("state") in JERO_TERMINAL_STATES:
@@ -14084,14 +14446,13 @@ def jero_settle_rejected_sync(external_order_id: str, exc) -> dict:
         if not _jero_claim(record, "final"):
             _jero_mark_review(record, "Another bot instance already finalized this order.")
         else:
-            _jero_refund(record, jero_api.money(record["total"]), f"supplier_rejected:{exc.code}")
             record["state"] = "failed"
             record["failure_code"] = exc.code
             mapping = api_product_mappings.get(record.get("mapping_key"))
             if exc.code == "out_of_stock" and isinstance(mapping, dict):
                 mapping["last_stock"] = 0
             record["updated_at"] = datetime.now().isoformat(timespec="seconds")
-            _jero_set_order_status(record, "Failed - Refunded", "Refunded")
+            _jero_set_order_status(record, "Failed", "Completed")
         try:
             save_bot_state_strict()
         except Exception as save_exc:
@@ -14114,6 +14475,8 @@ async def _jero_notify_once(bot, record: dict, key: str, text: str, keyboard=Non
 
 
 def jero_admin_notice_title(record: dict) -> str:
+    if record.get("state") == "failed" and not record.get("refund_reference"):
+        return "API ORDER FAILED - NEEDS REVIEW"
     return {
         "reserved": "API Order Submitted", "processing": "API Order Processing",
         "unknown": "API ORDER NEEDS SUPPORT", "completed": "API Product Sold",
@@ -14157,9 +14520,11 @@ async def _jero_notify_admins(bot, record: dict, title: str) -> None:
         if str(admin_id) in recipients:
             continue
         try:
-            await bot.send_message(admin_id, text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
+            order = _jero_find_order(record.get("order_id"))
+            keyboard = order_review_keyboard(order) if order else InlineKeyboardMarkup([
                 [InlineKeyboardButton("🧾 Supplier orders", callback_data="seller_api_jero_orders")],
-            ]))
+            ])
+            await bot.send_message(admin_id, text, parse_mode="HTML", reply_markup=keyboard)
             recipients.append(str(admin_id))
         except Exception as exc:
             print(f"Jero admin notice retry needed: {type(exc).__name__}")
@@ -14171,6 +14536,10 @@ async def jero_deliver(bot, external_order_id: str) -> bool:
     with jero_order_lock, topup_credit_lock:
         record = jero_orders.get(external_order_id)
         if not record or record.get("state") not in JERO_DELIVERY_STATES or record.get("delivery_sent"):
+            return False
+        order = _jero_find_order(record.get("order_id"))
+        resolution = (order or {}).get("admin_resolution") or {}
+        if resolution.get("source") in {"admin_verified", "admin_attested"} and resolution.get("kind") in {"refund", "delivery"}:
             return False
         if record.get("delivery_state") == "sending" and record.get("next_check_at", 0) <= _jero_now():
             record["delivery_state"] = "review"
@@ -14204,33 +14573,24 @@ async def jero_deliver(bot, external_order_id: str) -> bool:
         lines.extend(f"<code>{escape_html(item)}</code>" for item in record.get("delivered") or [])
         if kind == "ui8":
             lines.extend(["", f"⏳ {t(user_id, 'jero_ui8_valid_days')}"])
-    if record.get("state") == "partial":
+    if record.get("state") == "partial" and record.get("supplier_refunded_items"):
+        lines.extend(["", f"Supplier could not fulfill {int(record['supplier_refunded_items'])} item(s). "
+                         "No wallet refund was issued. Contact support for review."])
+    elif record.get("state") == "partial":
         lines.extend([
             "",
             f"↩️ Refunded items: {int(record.get('refunded_items', 0))} — "
             f"{format_money(float(record.get('refunded_amount') or 0))} returned to your wallet.",
         ])
-    delivery_bot = DeliverySendTracker(bot)
     try:
-        await send_html_lines(delivery_bot, user_id, lines)
+        await send_html_lines(bot, user_id, lines)
     except Exception as exc:
         with jero_order_lock, topup_credit_lock:
             record["delivery_attempts"] = int(record.get("delivery_attempts", 0) or 0) + 1
             record["delivery_last_error"] = type(exc).__name__
-            pre_send_failure = isinstance(exc, RetryAfter) or (
-                isinstance(exc, NetworkError) and isinstance(
-                    exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout),
-                )
-            )
-            if pre_send_failure and delivery_bot.sent == 0 and record["delivery_attempts"] < 4:
-                delay = exc.retry_after if isinstance(exc, RetryAfter) else 30
-                seconds = delay.total_seconds() if isinstance(delay, timedelta) else delay
-                record["delivery_state"] = "ready"
-                record["next_check_at"] = _jero_now() + max(30, seconds)
-            else:
-                record["delivery_state"] = "review"
-                _jero_mark_review(record, "Telegram delivery failed or may have been partially sent.")
-                _jero_set_order_status(record, "Paid - Delivery Needs Review")
+            record["delivery_state"] = "review"
+            _jero_mark_review(record, "Telegram delivery failed or may have been partially sent.")
+            _jero_set_order_status(record, "Paid - Delivery Needs Review", "Completed")
             save_bot_state_strict()
         return False
     with jero_order_lock, topup_credit_lock:
@@ -14264,7 +14624,8 @@ async def jero_after_update(bot, record: dict) -> None:
         jero_clear_secret(ext)
     if state in JERO_DELIVERY_STATES:
         await jero_deliver(bot, ext)
-    elif state == "processing":
+        state = record.get("state")
+    if state == "processing":
         await _jero_notify_once(bot, record, "processing", f"⏳ {t(user_id, 'jero_order_pending')}")
     elif state == "refunded":
         await _jero_notify_once(
@@ -14274,60 +14635,57 @@ async def jero_after_update(bot, record: dict) -> None:
             + f"\n\n{get_wallet_balance_text(user_id)}",
         )
     elif state == "failed":
-        code = record.get("failure_code")
-        key = {
-            "out_of_stock": "jero_supplier_out_of_stock",
-            "rate_limited": "jero_supplier_busy",
-        }.get(code, "jero_supplier_unavailable")
-        await _jero_notify_once(bot, record, "failed", f"❌ {t(user_id, key)}\n\n{get_wallet_balance_text(user_id)}")
-    elif state == "needs_review":
-        await _jero_notify_once(bot, record, "needs_review", f"🕓 {t(user_id, 'jero_needs_review')}")
-    elif state == "unknown":
-        await _jero_notify_once(bot, record, "unknown_support",
-            f"⚠️ {t(user_id, 'jero_needs_review')}\n\n<b>Order:</b> #{record['order_id']}\n"
-            f"<b>Support:</b> {escape_html(SUPPORT_USERNAME)}",
-            InlineKeyboardMarkup([[InlineKeyboardButton("Support", url=SUPPORT_URL)]]))
+        if not record.get("refund_reference"):
+            await _jero_notify_once(bot, record, "failed", order_delivery_failed_text(record["order_id"]),
+                                    api_purchase_failure_keyboard(user_id))
+    elif state in {"needs_review", "unknown"}:
+        key = "needs_review" if state == "needs_review" else "unknown_support"
+        await _jero_notify_once(bot, record, key, order_delivery_failed_text(record["order_id"]),
+                                api_purchase_failure_keyboard(user_id))
     await _jero_notify_admins(bot, record, jero_admin_notice_title(record))
     # Persist successful per-recipient notices, so failures can retry without resending to everyone.
     save_bot_state()
 
 
-async def jero_submit_order(bot, external_order_id: str, resend: bool = False) -> dict:
+async def jero_submit_order(bot, external_order_id: str) -> dict:
     record = jero_orders.get(external_order_id)
     if not record or record.get("state") not in JERO_PENDING_STATES:
         return record or {}
+    if external_order_id not in jero_fresh_reservations:
+        return await jero_reconcile_one(bot, external_order_id)
     provider_id = record["provider_id"]
     payload = dict(record["payload"])
     if record.get("kind") == "wordpress":
         password = _jero_get_secret(external_order_id)
         if not password:
-            # Never create a new supplier order without the customer's input.
-            return await jero_reconcile_one(bot, external_order_id, allow_resend=False)
+            jero_fresh_reservations.discard(external_order_id)
+            record = await asyncio.to_thread(
+                jero_settle_rejected_sync, external_order_id,
+                jero_api.JeroAPIError("Checkout input unavailable before supplier submission", "config"),
+            )
+            await jero_after_update(bot, record)
+            return record
         payload["password"] = password
-    never_sent = external_order_id in jero_fresh_reservations and not resend
     try:
         client = jero_client(provider_id)
         if jero_auth_blocked(provider_id):
             raise BuyerAPIError("Jero requests are paused after an authentication failure.", "config")
     except BuyerAPIError as exc:
         payload.pop("password", None)
-        if never_sent:
-            # Configuration problem before sending: the supplier never saw it.
-            jero_fresh_reservations.discard(external_order_id)
-            record = await asyncio.to_thread(
-                jero_settle_rejected_sync, external_order_id, jero_api.JeroAPIError(str(exc), "config"),
-            )
-        else:
-            record["next_check_at"] = _jero_now() + JERO_AUTH_PAUSE_SECONDS
+        # The customer order was accepted before supplier preflight.
+        jero_fresh_reservations.discard(external_order_id)
+        record = await asyncio.to_thread(
+            jero_settle_rejected_sync, external_order_id, jero_api.JeroAPIError(str(exc), "config"),
+        )
         await jero_after_update(bot, record)
         return record
     jero_fresh_reservations.discard(external_order_id)
     try:
-        result = await asyncio.to_thread(client.resend_order if resend else client.create_order, payload)
+        result = await asyncio.to_thread(client.create_order, payload)
     except jero_api.JeroAPIError as exc:
         _jero_note_error(provider_id, exc)
         record["sent_once"] = True
-        if exc.rejected_order and not resend:
+        if exc.rejected_order:
             record = await asyncio.to_thread(jero_settle_rejected_sync, external_order_id, exc)
         else:
             with jero_order_lock:
@@ -14343,12 +14701,12 @@ async def jero_submit_order(bot, external_order_id: str, resend: bool = False) -
     finally:
         payload.pop("password", None)
     record["sent_once"] = True
-    record = await asyncio.to_thread(jero_apply_result_sync, external_order_id, result, "resend" if resend else "create")
+    record = await asyncio.to_thread(jero_apply_result_sync, external_order_id, result, "create")
     await jero_after_update(bot, record)
     return record
 
 
-async def jero_reconcile_one(bot, external_order_id: str, allow_resend: bool = True) -> dict:
+async def jero_reconcile_one(bot, external_order_id: str) -> dict:
     record = jero_orders.get(external_order_id)
     if not record or record.get("state") not in JERO_PENDING_STATES:
         return record or {}
@@ -14366,19 +14724,8 @@ async def jero_reconcile_one(bot, external_order_id: str, allow_resend: bool = T
         if isinstance(exc, jero_api.JeroAPIError):
             _jero_note_error(provider_id, exc)
         record["last_error"] = code
-        can_resend = (
-            allow_resend
-            and code in JERO_LOOKUP_NOT_FOUND_CODES
-            and not record.get("lookup_only")
-            and not record.get("supplier_order_id")
-            and _buyer_api_bool_value(api_product_mappings.get(record.get("mapping_key"), {}).get("enabled"))
-            and record.get("state") in {"reserved", "unknown"}
-            and int(record.get("resends", 0) or 0) < JERO_MAX_RESENDS
-            and (record.get("kind") != "wordpress" or _jero_get_secret(external_order_id))
-        )
-        if can_resend:
-            record["resends"] = int(record.get("resends", 0) or 0) + 1
-            return await jero_submit_order(bot, external_order_id, resend=True)
+        # A lookup miss does not establish that the original create failed.
+        # Keep reconciling against the original reference without resubmitting.
         attempts = int(record["lookups"])
         record["next_check_at"] = now + min(900, 30 * (2 ** min(5, attempts))) + random.uniform(0, 10)
         age = now - float(record.get("created_ts", now) or now)
@@ -14868,7 +15215,7 @@ async def process_wallet_purchase(update_or_query, context: ContextTypes.DEFAULT
         del accounts[:qty]
         product["display_stock"] = max(0, display - qty)
         user_wallet[user_id] = float(balance - amount)
-        order = add_order_record(user_id, product_id, qty, float(amount), "Completed", "Wallet", delivered)
+        order = add_order_record(user_id, product_id, qty, float(amount), "Paid - Awaiting Delivery", "Wallet", delivered)
         tx = add_transaction_record(user_id, "Wallet Purchase", float(amount), "Completed", {
             "product_id": product_id, "qty": qty, "order_id": order["id"], "wallet_request_key": request_key,
         })
@@ -14889,15 +15236,21 @@ async def process_wallet_purchase(update_or_query, context: ContextTypes.DEFAULT
     try:
         await send_allocated_accounts(context.bot, user_id, product_id, delivered)
     except Exception as exc:
-        print(f"Wallet order {order['id']} delivery outcome requires review: {type(exc).__name__}")
-        await notify_admin_order(context.bot, user_id, product_id, qty, total, "Wallet (delivery requires review)")
+        order.update(status="Paid - Delivery Needs Review", delivery_review_required=True, updated_at=now_dt())
         try:
-            await context.bot.send_message(
-                user_id, f"Order #{order['id']} is paid. Check My Orders or contact support for delivery.",
-            )
-        except Exception as notify_error:
-            print(f"Wallet order {order['id']} status notification failed: {type(notify_error).__name__}")
+            save_bot_state_strict()
+        except Exception as persist_error:
+            print(f"Wallet delivery review save failed: {type(persist_error).__name__}")
+        print(f"Wallet order {order['id']} delivery outcome requires review: {type(exc).__name__}")
+        await notify_admin_order(context.bot, user_id, product_id, qty, total, "Wallet (delivery requires review)",
+                                 delivery_failed_order=order)
+        await notify_customer_delivery_failed(context.bot, user_id, order["id"])
         return True
+    order.update(status="Completed", telegram_delivery_confirmed_at=now_dt(), updated_at=now_dt())
+    try:
+        save_bot_state_strict()
+    except Exception as exc:
+        print(f"Wallet delivery receipt save failed: {type(exc).__name__}")
     await notify_admin_order(context.bot, user_id, product_id, qty, total, "Wallet")
 
     msg = (
@@ -15438,7 +15791,7 @@ def format_cryptomus_alert_amount(amount, currency):
     return f"{whole + '.' + fraction if fraction else whole} {currency}"
 
 
-def render_cryptomus_admin_alert(incident, record, result=None, *, problem_kind=None):
+def render_cryptomus_admin_alert(incident, record, result=None, *, problem_kind=None, credited_amount=None):
     problem, issue = CRYPTOMUS_ALERT_COPY.get(
         problem_kind or incident, ("Payment Requires Review", "Review the payment in Cryptomus.")
     )
@@ -15462,6 +15815,32 @@ def render_cryptomus_admin_alert(incident, record, result=None, *, problem_kind=
         result.get("uuid"), result.get("order_id")
     ) == (record["uuid"], record["order_id"]):
         paid, paid_currency = cryptomus_alert_amount(result.get("payment_amount"), result.get("payer_currency"))
+    reference = escape_html(str(record.get("uuid") or record.get("order_id") or "N/A")[:128])
+    if incident == "verification_pending":
+        return (
+            "⏳ <b>CRYPTOMUS PAYMENT VERIFICATION PENDING</b>\n\n"
+            f"👤 <b>Customer:</b> {escape_html(name[:160]) or 'N/A'}\n"
+            f"🔗 <b>Username:</b> {username_html}\n"
+            f"🆔 <b>User ID:</b> {user_id or 'N/A'}\n\n"
+            f"💰 <b>Required:</b> {format_cryptomus_alert_amount(required, required_currency)}\n"
+            f"💸 <b>Reported Paid:</b> {format_cryptomus_alert_amount(paid, paid_currency)}\n"
+            f"<b>Payment Reference:</b> <code>{reference}</code>\n\n"
+            "📌 <b>Status:</b> Verification Pending\n"
+            "📝 <b>Reason:</b> Cryptomus confirmation is temporarily unavailable or incomplete.\n\n"
+            "⚠️ Do not issue a replacement promo or refund until the payment status is confirmed."
+        )
+    if incident == "verification_confirmed":
+        amount_line = (f"<b>Amount Credited:</b> {format_money(credited_amount)}"
+                       if credited_amount is not None else "Payment recorded for the original order.")
+        return (
+            "✅ <b>CRYPTOMUS PAYMENT CONFIRMED</b>\n\n"
+            f"<b>Customer:</b> {escape_html(name[:160]) or 'N/A'}\n"
+            f"<b>Payment Reference:</b> <code>{reference}</code>\n"
+            f"{amount_line}\n\n"
+            "<b>Previous Status:</b> Verification Pending\n"
+            "<b>Current Status:</b> Confirmed\n\n"
+            "The payment was confirmed after an earlier verification delay."
+        )
     difference = ""
     if required is not None and paid is not None and required_currency == paid_currency:
         with localcontext() as context:
@@ -15492,7 +15871,14 @@ def render_cryptomus_admin_alert(incident, record, result=None, *, problem_kind=
     )
 
 
-async def alert_cryptomus_review(incident, reason, payment_id, *, record=None, result=None, problem_kind=None):
+def cryptomus_alert_keyboard(incident, payment_id):
+    if incident != "verification_pending" or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", payment_id):
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Check Payment Again", callback_data=f"cmcheck:{payment_id}")]])
+
+
+async def alert_cryptomus_review(incident, reason, payment_id, *, record=None, result=None, problem_kind=None,
+                                 credited_amount=None):
     if record is None:
         record = CRYPTOMUS_PAYMENTS.get(payment_id, {})
     print(f"Cryptomus review [{incident}]: {reason}. Invoice {payment_id}.")
@@ -15504,7 +15890,7 @@ async def alert_cryptomus_review(incident, reason, payment_id, *, record=None, r
         )}
         print(f"Cryptomus review details for invoice {payment_id}: {diagnostic!r}")
     try:
-        message = render_cryptomus_admin_alert(incident, record, result, problem_kind=problem_kind)
+        message = render_cryptomus_admin_alert(incident, record, result, problem_kind=problem_kind, credited_amount=credited_amount)
     except Exception as exc:
         print(f"Cryptomus admin alert rendering failed [{incident}] for invoice {payment_id}: {type(exc).__name__}")
         message = render_cryptomus_admin_alert(incident, {}, problem_kind=problem_kind)
@@ -15520,6 +15906,7 @@ async def alert_cryptomus_review(incident, reason, payment_id, *, record=None, r
                 cryptomus_local_alerts.add(key)
             await app_instance.bot.send_message(
                 chat_id=admin_id, text=message, parse_mode="HTML", disable_web_page_preview=True,
+                reply_markup=cryptomus_alert_keyboard(incident, payment_id),
             )
         except Exception as exc:
             print(f"Cryptomus admin alert could not be queued or sent [{incident}] for invoice {payment_id}: {type(exc).__name__}")
@@ -15533,6 +15920,7 @@ async def send_cryptomus_admin_alert(alert):
     try:
         await app_instance.bot.send_message(
             chat_id=alert["admin_id"], parse_mode="HTML", disable_web_page_preview=True,
+            reply_markup=cryptomus_alert_keyboard(incident, uuid),
             text=(alert["reason"].removeprefix(CRYPTOMUS_ALERT_HTML_PREFIX)
                   if alert["reason"].startswith(CRYPTOMUS_ALERT_HTML_PREFIX)
                   else render_cryptomus_admin_alert(incident, CRYPTOMUS_PAYMENTS.get(uuid, {}))),
@@ -15567,23 +15955,41 @@ async def process_cryptomus_admin_alerts():
         await send_cryptomus_admin_alert(alert)
 
 
-async def get_cryptomus_status_for_verification(record):
+async def alert_cryptomus_pending(record, reason, result=None):
+    if record["uuid"] in CRYPTOMUS_PROCESSED or record.get("payment_status") == "completed":
+        return
+    await alert_cryptomus_review("verification_pending", reason, record["uuid"], record=record, result=result)
+
+
+async def alert_cryptomus_late_confirmation(record, credited_amount=None):
+    uuid = record["uuid"]
+    try:
+        pending = (db.has_cryptomus_admin_alert(uuid, "verification_pending") if USE_DATABASE else
+                   any(payment_id == uuid and incident == "verification_pending"
+                       for payment_id, incident, _ in cryptomus_local_alerts))
+    except Exception as exc:
+        print(f"Cryptomus pending alert lookup failed: {type(exc).__name__}")
+        return
+    if pending:
+        await alert_cryptomus_review("verification_confirmed", "settled after pending verification", uuid,
+                                      record=record, credited_amount=credited_amount)
+
+
+async def get_cryptomus_status_for_verification(record, reported=None):
     try:
         response = await asyncio.to_thread(get_cryptomus_status, record)
         if not isinstance(response, dict) or not isinstance(response.get("result") or response, dict):
             raise ValueError("Invalid Cryptomus verification response")
         return response
     except Exception as exc:
-        await alert_cryptomus_review(
-            "verification_failed", f"provider lookup failed ({type(exc).__name__})",
-            record["uuid"], record=record,
-        )
+        await alert_cryptomus_pending(record, f"provider lookup failed ({type(exc).__name__})", reported)
         raise
 
 
 async def alert_cryptomus_payment_failure(record, status, result=None):
     actionable = {
         "wrong_amount": ("payment_mismatch", "provider reports an incorrect payment amount"),
+        "fail": ("payment_failure", "provider reports a payment error"),
         "system_fail": ("payment_failure", "provider could not process payment"),
         "refund_fail": ("refund_failure", "provider could not complete refund"),
         "locked": ("payment_locked", "provider locked this payment"),
@@ -15753,12 +16159,20 @@ async def finalize_cryptomus_record(record: dict, payload: dict = None, credited
     uuid = str(record.get("uuid") or record.get("payment_id"))
     result = payload or {}
     if not cryptomus_confirmation_matches(record, result):
-        if (result.get("uuid"), result.get("order_id")) != (record.get("uuid"), record.get("order_id")):
+        status = str(result.get("payment_status") or result.get("status") or "").lower()
+        identity_mismatch = any(result.get(key) not in (None, "", record.get(key))
+                                for key in ("uuid", "order_id"))
+        if identity_mismatch:
             problem_kind = "identity_mismatch"
-        elif result.get("is_final") is not True or not is_cryptomus_success_status(
-            result.get("payment_status") or result.get("status")
-        ):
-            problem_kind = "verification_failed"
+        elif is_cryptomus_failed_status(status) or status == "locked":
+            await alert_cryptomus_payment_failure(record, status, result)
+            return {"rejected": True}
+        elif (not is_cryptomus_success_status(status) or result.get("is_final") is not True
+              or any(result.get(key) in (None, "") for key in (
+                  "uuid", "order_id", "currency", "payer_currency", "amount", "payment_amount",
+              ))):
+            await alert_cryptomus_pending(record, "provider confirmation is incomplete or nonfinal", result)
+            return {"pending": True}
         else:
             problem_kind = "amount"
         await alert_cryptomus_review(
@@ -15779,6 +16193,8 @@ async def finalize_cryptomus_record(record: dict, payload: dict = None, credited
             )
         elif outcome == "stock":
             await alert_cryptomus_review("inventory_unavailable", "confirmed order awaiting inventory", uuid, record=record, result=result)
+        if outcome == "created":
+            await alert_cryptomus_late_confirmation(record)
         if overpaid and outcome in ("created", "stock"):
             await alert_cryptomus_review("overpaid", "provider confirmed overpayment", uuid, record=record, result=result)
         if outcome in ("created", "duplicate") and credited_by != "callback":
@@ -15815,6 +16231,7 @@ async def finalize_cryptomus_record(record: dict, payload: dict = None, credited
             network=record.get("network", ""),
         )
         if credit_result["credited"]:
+            await alert_cryptomus_late_confirmation(record, credit_result["record"]["amount"])
             if overpaid:
                 await alert_cryptomus_review("overpaid", "provider confirmed overpayment", uuid, record=record, result=result)
             await app_instance.bot.send_message(
@@ -15853,13 +16270,15 @@ async def handle_cryptomus_webhook(payload: dict):
         return
 
     if is_cryptomus_success_status(status):
-        verification = await get_cryptomus_status_for_verification(record)
+        verification = await get_cryptomus_status_for_verification(record, reported=payload)
         outcome = await finalize_cryptomus_record(record, verification.get("result") or verification, "callback")
-        if outcome and (outcome.get("rejected") or outcome.get("outcome") == "stock"):
+        if outcome and (outcome.get("rejected") or outcome.get("pending") or outcome.get("outcome") == "stock"):
             raise RuntimeError("Cryptomus payment could not be settled")
     else:
         print(f"Cryptomus non-settling webhook received. Invoice {uuid}.")
         await alert_cryptomus_payment_failure(record, status, payload)
+        if status in {"confirm_check", "process", "wrong_amount_waiting"}:
+            await alert_cryptomus_pending(record, "provider reports payment awaiting confirmation", payload)
     if is_cryptomus_failed_status(status) and uuid not in CRYPTOMUS_PROCESSED:
         user_id = int(record.get("user_id", 0))
         await app_instance.bot.send_message(
@@ -15867,6 +16286,38 @@ async def handle_cryptomus_webhook(payload: dict):
             text=f"❌ <b>{t(user_id, 'payment_failed')}</b>\n\n{t(user_id, 'status')}: <code>{escape_html(status)}</code>",
             parse_mode="HTML",
         )
+
+
+async def run_cryptomus_admin_recheck(query, user_id, payment_id):
+    if not is_admin(user_id) or query.message is None or query.message.chat_id != user_id:
+        return
+    record = CRYPTOMUS_PAYMENTS.get(payment_id)
+    if not record:
+        await query.message.reply_text("The original Cryptomus invoice could not be found.")
+        return
+    if payment_id in CRYPTOMUS_PROCESSED or record.get("payment_status") == "completed":
+        await query.message.reply_text("Payment already recorded. No additional credit was issued.")
+        return
+    try:
+        response = await get_cryptomus_status_for_verification(record)
+    except Exception:
+        await query.message.reply_text("Verification Pending. Cryptomus confirmation is temporarily unavailable.")
+        return
+    result = response.get("result") or response
+    outcome = await finalize_cryptomus_record(record, result, "admin_recheck") or {}
+    if outcome.get("pending"):
+        status = "Verification Pending. Do not issue a replacement promo or refund yet."
+    elif outcome.get("rejected"):
+        status = "Payment requires review. Cryptomus reported a rejection or an invoice mismatch."
+    elif outcome.get("credited") or outcome.get("already_credited"):
+        status = "Payment confirmed. The wallet credit was recorded once."
+    elif outcome.get("outcome") in {"created", "duplicate"}:
+        status = "Payment confirmed for the original order."
+    elif outcome.get("outcome") == "stock":
+        status = "Payment confirmed. The original order is awaiting stock."
+    else:
+        status = "Payment requires review. No additional settlement was confirmed."
+    await query.message.reply_text(status)
 
 
 async def run_cryptomus_manual_verify(query, user_id: int, kind: str = None, payment_id: str = ""):
@@ -15915,6 +16366,8 @@ async def run_cryptomus_manual_verify(query, user_id: int, kind: str = None, pay
                 await query.message.reply_text("Payment already confirmed. Wallet was already updated.")
             elif credit_result and credit_result.get("outcome") == "duplicate":
                 await query.message.reply_text("Payment already recorded. Check My Orders or contact support.")
+            elif credit_result and credit_result.get("pending"):
+                await query.message.reply_text("Payment verification is pending. Please try again later.")
             elif credit_result and (credit_result.get("rejected") or credit_result.get("outcome") == "conflict"):
                 await query.message.reply_text(f"Payment requires review. Please contact {SUPPORT_USERNAME}.")
         elif is_cryptomus_failed_status(status):
@@ -15922,6 +16375,8 @@ async def run_cryptomus_manual_verify(query, user_id: int, kind: str = None, pay
                 f"❌ Payment status: {status}\n\nPlease create a new payment request or contact live support: {SUPPORT_USERNAME}"
             )
         else:
+            if status != "check" and status != "refund_process" and status != "locked":
+                await alert_cryptomus_pending(record, "provider confirmation is pending", result)
             await query.message.reply_text(
                 "⌛ Payment not confirmed yet.\n\n"
                 "Please wait 1–2 minutes and tap Verify again.\n"
@@ -16815,7 +17270,14 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ <b>You are not allowed to open admin panel.</b>", parse_mode="HTML")
         return
     enter_admin_mode(user_id)
-    await send_admin_main_text(update, "🛠 <b>ADMIN MODE ON</b>\n\nBottom menu now switched to admin menu.")
+    await send_admin_main_text(
+        update,
+        "👑 <b>SUPREME LEADER — ADMIN PANEL</b>\n\n"
+        "👋 Welcome back, Supreme Leader!\n\n"
+        "✅ Manage your shop from one place.\n"
+        "⚡ Fast access • 🔐 Secure management\n\n"
+        "Choose an option below 👇",
+    )
 
 
 async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -17141,6 +17603,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     ensure_user(user_id, update.effective_user)
     text = update.message.text.strip()
+    if private_customer_admin(update) and context.user_data.pop("ops_search_input", False):
+        context.user_data["ops_search_term"] = text[:180]
+        body, keyboard = customer_admin_page("matches", 0, text[:180])
+        await send_inline_from_text(update, body, keyboard)
+        return
     state = user_state[user_id]
     step = state.get("step", "main")
     message_chat_id = getattr(getattr(update, "effective_chat", None), "id", getattr(update.message, "chat_id", None))
@@ -18346,7 +18813,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_state[user_id] = {"step": "balance_reason_input"}
         await update.message.reply_text(
             "📝 <b>Reason / Note</b>\n\n"
-            "Send a short reason for this wallet update.\n"
+            "Send a reason or enter <code>-</code> to skip.\n"
             "Example: <code>Manual service delivered</code>",
             reply_markup=admin_menu(),
             parse_mode="HTML",
@@ -18355,7 +18822,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if step == "balance_reason_input":
-        reason = text.strip()
+        reason = "Admin adjustment" if text.strip() == "-" else text.strip()
         if not reason:
             await update.message.reply_text("❌ <b>Reason cannot be empty.</b>", parse_mode="HTML")
             return
@@ -18711,8 +19178,11 @@ async def run_simple_verify_flow(query, context, user_id: int, record_kind: str)
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
-    await query.answer()
     data = query.data
+    if isinstance(data, str) and data.startswith("ops:"):
+        await handle_customer_admin(update, context, data.split(":"))
+        return
+    await query.answer()
     store_chat_id = getattr(query.message, "chat_id", None)
 
     if data == "required_channel_check":
@@ -18730,6 +19200,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ensure_user(user_id, query.from_user)
 
     if data == "noop":
+        return
+
+    if data.startswith("cmcheck:"):
+        await run_cryptomus_admin_recheck(query, user_id, data.partition(":")[2])
         return
 
     if data.startswith("cmpay:verify:"):
@@ -20806,19 +21280,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "balance_confirm_update" or data.startswith("balance_confirm_update:"):
-        ok, msg, old_balance, new_balance = apply_admin_balance_adjustment(user_id, data.partition(":")[2])
+        nonce = data.partition(":")[2]
+        ok, msg, old_balance, new_balance = apply_admin_balance_adjustment(user_id, nonce)
         if ok:
             save_bot_state()
             target_user_id = int(admin_temp.get(user_id, {}).get("target_user_id", 0) or 0)
+            request_key = f"admin:{user_id}:{nonce}"
+            transaction = next((tx for tx in reversed(user_transactions.get(target_user_id, ()))
+                                if (tx.get("meta") or {}).get("wallet_request_key") == request_key), {})
             reset_admin_temp(user_id)
             user_state[user_id] = {"step": "balance_admin"}
+            outcome = await send_admin_financial_notice(
+                context.bot, target_user_id, "wallet_adjustment", admin_balance_notice(old_balance, new_balance),
+                report_outcome=True,
+            )
+            if outcome[0] == "Telegram Accepted":
+                print(f"Wallet adjustment notice accepted by Telegram: customer_id={target_user_id}")
             await send_inline_from_callback(
                 query,
-                "✅ <b>Balance updated.</b>\n\n"
-                f"<b>User ID:</b> <code>{target_user_id}</code>\n"
-                f"<b>Old Balance:</b> {format_money(old_balance)}\n"
-                f"<b>New Balance:</b> {format_money(new_balance)}",
-                user_balance_admin_keyboard(),
+                admin_wallet_confirmation(target_user_id, query.from_user, transaction, old_balance, new_balance, outcome),
+                admin_wallet_confirmation_keyboard(target_user_id),
             )
         else:
             await send_inline_from_callback(query, f"❌ <b>{escape_html(msg)}</b>", user_balance_admin_keyboard())
@@ -21660,40 +22141,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         result = cancel_manual_order_with_refund(order_id, user_id)
         order = result.get("order") or find_order_by_id(order_id)
         if result.get("ok") and order:
-            notification_key = str(order.get("id"))
-            with manual_order_lock:
-                should_notify_customer = (
-                    not order.get("refund_customer_notified_at")
-                    and notification_key not in manual_refund_notification_in_progress
-                )
-                if should_notify_customer:
-                    manual_refund_notification_in_progress.add(notification_key)
-            if should_notify_customer:
-                try:
-                    await context.bot.send_message(
-                    order["user_id"],
-                    "❌ <b>Order Cancelled</b>\n\n"
-                    f"<b>Order ID:</b> #{order['id']}\n"
-                    f"<b>Product:</b> {escape_html(order['product'])}\n"
-                    f"<b>Refunded:</b> {format_money(order['refunded_amount'])}\n"
+            customer_id = int(order.get("original_wallet_user_id", order["user_id"]))
+            if not result.get("duplicate") and not order.get("refund_customer_notified_at"):
+                delivered = await send_admin_financial_notice(
+                    context.bot, customer_id, "wallet_refund",
+                    "↩️ <b>WALLET REFUND COMPLETED</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+                    f"<b>Order:</b> #{order_id}\n"
+                    f"<b>Amount credited:</b> {format_money(wallet_usd(order['refunded_amount']))}\n"
                     f"<b>New Wallet Balance:</b> {format_money(result['balance'])}\n\n"
-                    "Your order has been cancelled. The full payment has been returned to your wallet.",
-                    parse_mode="HTML",
-                    reply_markup=manual_purchase_success_keyboard(order["user_id"]),
-                    )
-                    with manual_order_lock, topup_credit_lock:
+                    "Your order was cancelled and the refund was credited to your wallet.",
+                    order_id=order_id, reply_markup=manual_purchase_success_keyboard(customer_id),
+                )
+                with manual_order_lock, topup_credit_lock:
+                    order["refund_customer_notice_status"] = "sent" if delivered else "failed"
+                    if delivered:
                         order["refund_customer_notified_at"] = now_dt()
-                        order["updated_at"] = now_dt()
-                        _sync_manual_order_to_user(order)
-                        try:
-                            save_bot_state_strict()
-                        except Exception as exc:
-                            order["refund_notification_persistence_error"] = f"{type(exc).__name__}: {exc}"[:500]
-                except Exception as exc:
-                    print(f"Manual refund customer notification failed safely: {type(exc).__name__}")
-                finally:
-                    with manual_order_lock:
-                        manual_refund_notification_in_progress.discard(notification_key)
+                    _sync_manual_order_to_user(order)
+                    try:
+                        save_bot_state_strict()
+                    except Exception as exc:
+                        print(f"Wallet refund notice status save failed: order_id={order_id} error={type(exc).__name__}")
             message = "Refund completed exactly once." if not result.get("duplicate") else "Order was already refunded; no additional credit was made."
             await send_inline_from_callback(query, f"✅ <b>{escape_html(message)}</b>\n\n{render_manual_order_admin_detail(order)}", manual_orders_page_keyboard("refunded", 0))
         else:

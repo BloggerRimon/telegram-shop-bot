@@ -614,7 +614,8 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.client.resent)
         self.client.lookup_results.append(completed(["demo|secret"]))
         await bot.jero_reconcile_one(self.context.bot, record["external_order_id"])
-        self.assertTrue(record["delivery_sent"])
+        self.assertFalse(record["delivery_sent"])
+        self.assertEqual(record["delivery_state"], "review")
         self.assertEqual(bot.user_wallet[self.user_id], 17.5)
         texts = " ".join(self.texts())
         self.assertNotIn(bot.t(self.user_id, "wallet_not_enough"), texts)
@@ -630,23 +631,25 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.user_wallet[self.user_id], 17.5)
         self.client.lookup_results.append(completed(["x|y"]))
         record = await bot.jero_reconcile_one(self.context.bot, record["external_order_id"])
-        self.assertEqual(record["state"], "completed")
+        self.assertEqual(record["state"], "needs_review")
+        self.assertEqual(record["delivered"], ["x|y"])
+        self.assertFalse(record["delivery_sent"])
         self.assertEqual(self.client.lookups, [record["external_order_id"]])
         self.assertEqual(len(self.client.created), 1)
         self.assertEqual(bot.user_wallet[self.user_id], 17.5)
 
-    async def test_same_id_resend_after_lookup_not_found(self):
+    async def test_lookup_not_found_does_not_resubmit(self):
         mapping = self.add_jero()
         draft = await self.confirm(mapping, 1)
         self.client.create_results.append(jero_api.JeroAPIError("net", "network", retryable=True, order_may_exist=True))
         record = await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
         ext = record["external_order_id"]
         self.client.lookup_results.append(jero_api.JeroAPIError("not found", "order_not_found"))
-        self.client.create_results.append(completed(["r|s"]))
         record = await bot.jero_reconcile_one(self.context.bot, ext)
-        self.assertEqual(record["state"], "completed")
-        self.assertEqual(self.client.resent[0], self.client.created[0])   # identical payload and ID
-        self.assertEqual(self.client.resent[0]["external_order_id"], ext)
+        self.assertEqual(record["state"], "unknown")
+        self.assertEqual(record["external_order_id"], ext)
+        self.assertEqual(len(self.client.created), 1)
+        self.assertEqual(self.client.resent, [])
 
     async def test_processing_then_completed_and_refunded(self):
         mapping = self.add_jero()
@@ -668,8 +671,8 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         before = bot.user_wallet[self.user_id]
         self.client.lookup_results.append(jero_api.normalize_order({"order_id": 10, "status": "refunded", "message": "Install failed"}))
         record = await bot.jero_reconcile_one(self.context.bot, record["external_order_id"])
-        self.assertEqual(record["state"], "refunded")
-        self.assertEqual(bot.user_wallet[self.user_id], before + 2.5)
+        self.assertEqual(record["state"], "failed")
+        self.assertEqual(bot.user_wallet[self.user_id], before)
 
     async def test_double_refund_prevention(self):
         mapping = self.add_jero()
@@ -677,6 +680,9 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         self.client.create_results.append(jero_api.normalize_order({"order_id": 3, "status": "processing", "items": []}))
         record = await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
         ext = record["external_order_id"]
+        # Simulate a refund already recorded under the previous policy.
+        bot._jero_refund(record, bot.jero_api.money(record["total"]), "historical")
+        record["state"] = "refunded"
         refunded = jero_api.normalize_order({"order_id": 3, "status": "refunded"})
         bot.jero_apply_result_sync(ext, refunded)
         bot.jero_apply_result_sync(ext, refunded)
@@ -696,7 +702,7 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.user_wallet[self.user_id], 15.0)   # no guessed refund
         self.assertFalse(record["delivery_sent"])
 
-    async def test_delivery_failure_retries_without_new_purchase(self):
+    async def test_delivery_failure_is_held_for_admin(self):
         mapping = self.add_jero()
         draft = await self.confirm(mapping, 1)
         self.client.create_results.append(completed(["k|v"]))
@@ -710,11 +716,11 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
 
         self.context.bot.send_message = flaky
         record = await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
-        self.assertEqual(record["state"], "completed")
+        self.assertEqual(record["state"], "needs_review")
         self.assertFalse(record["delivery_sent"])
         record["next_check_at"] = 0
         await bot.jero_reconcile_once(self.context.bot)
-        self.assertTrue(record["delivery_sent"])
+        self.assertFalse(record["delivery_sent"])
         self.assertEqual(len(self.client.created), 1)
 
     async def test_ambiguous_delivery_is_not_resent(self):
@@ -730,7 +736,7 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         delivery.assert_awaited_once()
         self.assertEqual(bot.user_wallet[self.user_id], 17.5)
 
-    async def test_historical_refund_conflict_is_flagged_without_side_effects(self):
+    async def test_failed_order_supplier_conflict_is_flagged_without_side_effects(self):
         mapping = self.add_jero()
         draft = await self.confirm(mapping, 1)
         self.client.create_results.append(jero_api.JeroAPIError("unavailable", "out_of_stock"))
@@ -745,7 +751,7 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await bot.jero_deliver(self.context.bot, ext))
         self.assertEqual(bot.all_orders, orders_before)
         self.assertEqual(bot.all_transactions, transactions_before)
-        self.assertEqual(bot.user_wallet[self.user_id], 20.0)
+        self.assertEqual(bot.user_wallet[self.user_id], 17.5)
         self.assertEqual(len(self.texts()), calls_before)
 
     async def test_restart_recovery_from_snapshot(self):
@@ -762,7 +768,8 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         bot.jero_orders[ext]["next_check_at"] = 0
         self.client.lookup_results.append(completed(["z|z"]))
         await bot.jero_reconcile_once(self.context.bot)
-        self.assertEqual(bot.jero_orders[ext]["state"], "completed")
+        self.assertEqual(bot.jero_orders[ext]["state"], "needs_review")
+        self.assertFalse(bot.jero_orders[ext]["delivery_sent"])
         self.assertEqual(len(self.client.created), 1)
 
     async def test_wordpress_flow_password_handling_and_restart(self):
@@ -804,8 +811,8 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.resent, [])
         self.client.lookup_results.append(jero_api.normalize_order({"order_id": 8, "status": "completed", "message": "Installed"}))
         record = await bot.jero_reconcile_one(self.context.bot, record["external_order_id"])
-        self.assertEqual(record["state"], "completed")
-        self.assertIn(bot.t(self.user_id, "jero_wp_completed"), " ".join(self.texts()))
+        self.assertEqual(record["state"], "needs_review")
+        self.assertIn("Order Delivery Failed", " ".join(self.texts()))
         self.assertEqual(bot.jero_secret_inputs, {})
 
     async def test_wordpress_cancel_clears_password(self):
@@ -846,7 +853,7 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         self.client.lookup_results.append(partial)
         record = await bot.jero_reconcile_one(self.context.bot, record["external_order_id"])
         self.assertEqual(record["state"], "partial")
-        self.assertEqual(bot.user_wallet[self.user_id], 17.0)    # one item refunded at selling price
+        self.assertEqual(bot.user_wallet[self.user_id], 14.0)    # Accepted charge is retained.
         joined = " ".join(self.texts())
         self.assertIn("sendgb.test/abc", joined)
         self.assertIn(bot.t(self.user_id, "jero_ui8_valid_days"), joined)
@@ -862,14 +869,27 @@ class JeroPurchaseTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["state"], "needs_review")
         self.assertEqual(bot.user_wallet[self.user_id], 14.0)   # unknown refund not guessed
 
-    async def test_rejected_codes_refund_and_rate_limited_message(self):
+    async def test_rejected_order_retains_accepted_charge(self):
         mapping = self.add_jero()
         draft = await self.confirm(mapping, 1)
         self.client.create_results.append(jero_api.JeroAPIError("busy", "rate_limited", retryable=True))
         record = await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
         self.assertEqual(record["state"], "failed")
-        self.assertEqual(bot.user_wallet[self.user_id], 20.0)
-        self.assertIn(bot.t(self.user_id, "jero_supplier_busy"), " ".join(self.texts()))
+        self.assertEqual(bot.user_wallet[self.user_id], 17.5)
+        self.assertIn("Order Delivery Failed", " ".join(self.texts()))
+
+    async def test_local_supplier_configuration_failure_keeps_accepted_order(self):
+        mapping = self.add_jero()
+        draft = await self.confirm(mapping, 1)
+        with patch.object(bot, "jero_client", side_effect=bot.BuyerAPIError("unavailable", "config")):
+            record = await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
+            await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
+        self.assertEqual(record["state"], "failed")
+        self.assertEqual(bot._jero_find_order(record["order_id"])["status"], "Failed")
+        self.assertEqual(bot.user_wallet[self.user_id], 17.5)
+        self.assertEqual(self.client.created, [])
+        self.assertFalse(record.get("refund_reference"))
+        self.assertIn("Order Delivery Failed", " ".join(self.texts()))
 
     async def test_persistence_failure_before_send_rolls_back(self):
         mapping = self.add_jero()

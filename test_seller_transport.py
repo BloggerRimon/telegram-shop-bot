@@ -76,23 +76,28 @@ class CheckoutTests(Phase15StateMixin,unittest.IsolatedAsyncioTestCase):
         self.token=bot.api_shop_callback_token('S_20','seller_2')
         self.context=SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
 
-    async def test_preflight_failure_keeps_wallet_and_order_history_unchanged(self):
+    async def test_preflight_failure_after_acceptance_keeps_debit_and_order(self):
         with patch.object(bot,'get_seller_api_provider',return_value=PROVIDER), \
              patch.object(bot,'purchase_buyer_api_product',side_effect=bot.BuyerAPIError('not sent','not_sent')) as post:
             ok=await bot.process_api_shop_purchase(self.context,self.user_id,self.token,1)
         self.assertFalse(ok);post.assert_called_once()
-        self.assertEqual(bot.user_wallet[self.user_id],10)
-        self.assertEqual(bot.all_orders,[])
+        self.assertEqual(bot.wallet_balance_usd(self.user_id), bot.wallet_usd(6.40))
+        self.assertEqual(bot.all_orders[0]['status'], 'pending_support')
 
-    async def test_existing_unknown_order_blocks_second_charge_including_legacy_order(self):
-        bot.all_orders.append({'id':3046,'user_id':self.user_id,'api_product_id':'S_20',
-                               'product_type':'api','status':'pending_support','failure_category':'timeout'})
-        with patch.object(bot,'get_seller_api_provider',return_value=PROVIDER), \
-             patch.object(bot,'purchase_buyer_api_product') as post:
-            ok=await bot.process_api_shop_purchase(self.context,self.user_id,self.token,1)
-        self.assertFalse(ok);post.assert_not_called()
-        self.assertEqual(bot.user_wallet[self.user_id],10)
-        self.assertIn('#3046',self.context.bot.send_message.await_args.args[1])
+    async def test_legacy_unknown_order_allows_new_purchase(self):
+        old = {"id": 3046, "user_id": self.user_id, "api_product_id": "S_20",
+               "product_type": "api", "status": "pending_support", "failure_category": "timeout"}
+        bot.all_orders.append(old.copy())
+        result = {"accounts": ["synthetic|account"], "order_code": "new-supplier-order"}
+        with patch.object(bot, "get_seller_api_provider", return_value=PROVIDER), patch.object(
+            bot, "purchase_buyer_api_product", return_value=result
+        ) as post:
+            ok = await bot.process_api_shop_purchase(self.context, self.user_id, self.token, 1)
+        self.assertTrue(ok)
+        post.assert_called_once()
+        self.assertEqual(bot.all_orders[0], old)
+        self.assertEqual(len(bot.all_orders), 2)
+        self.assertEqual(bot.all_orders[1]["seller_order_code"], "new-supplier-order")
 
     def test_new_support_order_records_provider(self):
         order=bot.add_api_pending_support_order_record(self.user_id,self.mapping,1,3.6,3.6,'timeout')

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from telegram.error import Forbidden
 
 import bot
 import database
@@ -122,16 +123,16 @@ def test_mapped_checkout_reserves_before_supplier_and_never_replays(wallet, monk
     monkeypatch.setattr(bot, "purchase_buyer_api_product", post)
     purchase = lambda: bot.process_api_shop_purchase(wallet, 23, "test-token", 1, request_key="checkout-8")
     assert asyncio.run(purchase()) is (mode == "completed")
+    customer_notice = wallet.bot.send_message.await_args
     assert asyncio.run(purchase()) is False
     post.assert_called_once()
     saved = database.load_state()
-    if mode == "not_sent":
-        assert bot.wallet_balance_usd(23) == Decimal("3.60")
-        assert saved["all_orders"] == saved["all_transactions"] == []
-    else:
-        assert bot.wallet_balance_usd(23) == Decimal("0.00")
-        assert len(saved["all_orders"]) == len(saved["all_transactions"]) == 1
-        assert saved["all_orders"][0]["status"] == ("Completed" if mode == "completed" else "pending_support")
+    assert bot.wallet_balance_usd(23) == Decimal("0.00")
+    assert len(saved["all_orders"]) == len(saved["all_transactions"]) == 1
+    assert saved["all_orders"][0]["status"] == ("Completed" if mode == "completed" else "pending_support")
+    if mode != "completed":
+        assert "Order Delivery Failed" in customer_notice.args[1]
+        assert customer_notice.kwargs["reply_markup"].inline_keyboard[0][0].url == bot.SUPPORT_URL
 
 
 def test_wallet_cent_arithmetic_reconstructs_legacy_float_and_exact_total(wallet, monkeypatch):
@@ -140,3 +141,126 @@ def test_wallet_cent_arithmetic_reconstructs_legacy_float_and_exact_total(wallet
     monkeypatch.setattr(bot, "get_effective_unit_price", lambda *args: 1.2)
     _, total = bot.calculate_order_total("test", 3, 23)
     assert bot.wallet_usd(total) == Decimal("3.60")
+
+@pytest.mark.parametrize("old_status", ["Failed", "pending_support", "Pending", "Processing", "Delivery Error"])
+def test_independent_checkout_preserves_old_order_and_cannot_replay(wallet, monkeypatch, old_status):
+    old_order = {"id": 3137, "user_id": 23, "status": old_status, "product_type": "api",
+                 "api_product_id": "E11", "provider_id": "seller_2"}
+    monkeypatch.setattr(bot, "all_orders", [old_order])
+    monkeypatch.setattr(bot, "find_api_shop_mapping", lambda _: {
+        "api_product_id": "E11", "provider_id": "seller_2", "name": "Fixture", "selling_price": 3.60,
+    })
+    monkeypatch.setattr(bot, "get_seller_api_provider", lambda _: {"enabled": True, "configured": True})
+    monkeypatch.setattr(bot, "validate_api_shop_purchase", lambda *args: None)
+    post = Mock(return_value={"accounts": ["synthetic|account"], "order_code": "test-supplier"})
+    monkeypatch.setattr(bot, "purchase_buyer_api_product", post)
+
+    if old_status != "Failed":
+        monkeypatch.setattr(bot, "user_wallet", {23: 7.20})
+    if old_status == "Failed":
+        monkeypatch.setattr(bot, "user_wallet", {23: 0})
+        monkeypatch.setattr(bot, "user_mode", {23: "client"})
+        monkeypatch.setattr(bot, "user_state", {23: {"step": "awaiting_promo"}})
+        monkeypatch.setattr(bot, "used_promo_codes", {23: set()})
+        monkeypatch.setattr(bot, "PROMO_CODES", {"FIXTURE": {"amount": 3.60, "enabled": True, "one_time": True}})
+        monkeypatch.setattr(bot, "send_client_main_text", AsyncMock())
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=23),
+                                 message=SimpleNamespace(text="fixture", chat_id=23))
+        asyncio.run(bot.handle_text(update, wallet))
+        assert bot.wallet_balance_usd(23) == Decimal("3.60")
+        assert "FIXTURE" not in bot.PROMO_CODES
+
+    purchase = lambda: bot.process_api_shop_purchase(wallet, 23, "new", 1, request_key="new-confirmation")
+    assert asyncio.run(purchase()) is True
+    assert asyncio.run(purchase()) is False
+    assert bot.wallet_balance_usd(23) == Decimal("0.00" if old_status == "Failed" else "3.60")
+    post.assert_called_once()
+    saved = database.load_state()["all_orders"]
+    assert saved[0] == old_order
+    assert len(saved) == 2 and saved[1]["id"] != 3137
+
+def test_local_delivery_failure_stays_paid_for_review(wallet, monkeypatch):
+    sender = AsyncMock(side_effect=RuntimeError("Telegram outcome unknown"))
+    monkeypatch.setattr(bot, "send_allocated_accounts", sender)
+    bot.user_wallet[23] = 7.20
+    assert asyncio.run(bot.process_wallet_purchase(checkout(80), wallet, 23, "test", 1, 3.60))
+    assert not asyncio.run(bot.process_wallet_purchase(checkout(80), wallet, 23, "test", 1, 3.60))
+    sender.assert_awaited_once()
+    state = database.load_state()
+    assert state["user_wallet"]["23"] == 3.60
+    assert state["all_orders"][0]["status"] == "Paid - Delivery Needs Review"
+    assert len(state["all_transactions"]) == 1
+    assert "Order Delivery Failed" in wallet.bot.send_message.await_args.args[1]
+    order = state["all_orders"][0]
+    rendered = bot.render_user_order_details(23, order["id"])
+    assert all(item not in rendered for item in order["delivered_items"])
+
+
+@pytest.mark.parametrize(("action", "notice", "amount_text", "balance"), [
+    ("add", "WALLET BALANCE ADDED", "Amount credited:</b> $1.25", "4.85"),
+    ("minus", "WALLET BALANCE ADJUSTED", "Amount deducted:</b> $1.25", "2.35"),
+])
+def test_admin_balance_notice_uses_committed_values_once(wallet, monkeypatch, action, notice, amount_text, balance):
+    admin = next(iter(bot.ADMIN_IDS))
+    bot.admin_temp[admin] = {"balance_action": action, "target_user_id": 23, "balance_amount": "1.25",
+                            "balance_nonce": "once", "balance_reason": "internal-admin-note"}
+    monkeypatch.setattr(bot, "user_profiles", {23: {"first_name": "Fixture <Customer>", "username": "shop_fixture"}})
+    query = SimpleNamespace(data="balance_confirm_update:once", message=SimpleNamespace(reply_text=AsyncMock()),
+                            from_user=SimpleNamespace(id=admin, first_name="Fixture Admin", username="shop_admin"),
+                            answer=AsyncMock())
+
+    async def committed_send(user_id, text, **_):
+        assert user_id == 23
+        assert database.load_state()["user_wallet"]["23"] == float(balance)
+        assert notice in text and amount_text in text and "$3.60" in text and f"${balance}" in text
+        assert "internal-admin-note" not in text
+
+    wallet.bot.send_message.side_effect = committed_send
+
+    async def exercise():
+        query.data = "balance_confirm_update:stale"
+        await bot.handle_callback(SimpleNamespace(callback_query=query), wallet)
+        wallet.bot.send_message.assert_not_awaited()
+        query.data = "balance_confirm_update:once"
+        await bot.handle_callback(SimpleNamespace(callback_query=query), wallet)
+        confirmation = query.message.reply_text.await_args
+        text = confirmation.args[0]
+        transaction = bot.all_transactions[0]
+        assert all(field in text for field in (
+            "Fixture &lt;Customer&gt;", "@shop_fixture", "<code>23</code>", "Fixture Admin", "@shop_admin",
+            "Add Balance" if action == "add" else "Minus Balance", "$1.25", "$3.60",
+            f"${balance}", "internal-admin-note", bot.format_dt(transaction["created_at"]),
+            f"#{transaction['id']}", "Telegram Accepted",
+        ))
+        assert "Customer Received" not in text
+        buttons = confirmation.kwargs["reply_markup"].inline_keyboard[0]
+        assert [button.callback_data for button in buttons] == ["ops:profile:23", "ops:ledger:0:23"]
+        await bot.handle_callback(SimpleNamespace(callback_query=query), wallet)
+
+    asyncio.run(exercise())
+    wallet.bot.send_message.assert_awaited_once()
+    assert len(database.load_state()["all_transactions"]) == 1
+
+
+@pytest.mark.parametrize(("error", "status", "detail"), [
+    (RuntimeError("sensitive provider error"), "Unconfirmed", "RuntimeError"),
+    (Forbidden("bot was blocked by the user <fixture>"), "Failed", "bot was blocked by the user &lt;fixture&gt;"),
+])
+def test_failed_customer_notice_does_not_reverse_committed_adjustment(wallet, capsys, error, status, detail):
+    admin = next(iter(bot.ADMIN_IDS))
+    bot.admin_temp[admin] = {"balance_action": "add", "target_user_id": 23, "balance_amount": "1.25",
+                            "balance_nonce": "once"}
+    wallet.bot.send_message.side_effect = error
+    query = SimpleNamespace(data="balance_confirm_update:once", message=SimpleNamespace(reply_text=AsyncMock()),
+                            from_user=SimpleNamespace(id=admin), answer=AsyncMock())
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), wallet))
+    assert database.load_state()["user_wallet"]["23"] == 4.85
+    output = capsys.readouterr().out
+    assert "Customer financial notice failed" in output and type(error).__name__ in output
+    assert "sensitive provider error" not in output
+    reply = query.message.reply_text.await_args.args[0]
+    assert "WALLET ADJUSTMENT SAVED" in reply and f"Customer notification:</b> {status}" in reply
+    assert detail in reply
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), wallet))
+    wallet.bot.send_message.assert_awaited_once()
+    assert database.load_state()["user_wallet"]["23"] == 4.85

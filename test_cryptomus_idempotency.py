@@ -411,7 +411,8 @@ def test_admin_overpayment_webhook_replay_queues_one_alert(pg, monkeypatch):
     assert "<b>Difference:</b> 0.21 USDT" in send.call_args.kwargs["text"]
 
 
-def test_provider_lookup_failure_queues_review_and_preserves_webhook_failure(pg, monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError, TimeoutError])
+def test_provider_lookup_failure_queues_review_and_preserves_webhook_failure(pg, monkeypatch, error):
     record, result = invoice()
     send = AsyncMock()
     monkeypatch.setattr(bot, "CRYPTOMUS_PAYMENTS", {record["uuid"]: record})
@@ -420,19 +421,123 @@ def test_provider_lookup_failure_queues_review_and_preserves_webhook_failure(pg,
     monkeypatch.setattr(bot, "app_instance", SimpleNamespace(bot=SimpleNamespace(send_message=send)))
 
     def fail_lookup(_):
-        raise TimeoutError("provider error with private diagnostics")
+        raise error("provider error with private diagnostics")
 
     monkeypatch.setattr(bot, "get_cryptomus_status", fail_lookup)
 
     async def exercise():
         for _ in range(2):
-            with pytest.raises(TimeoutError):
+            with pytest.raises(error):
                 await bot.handle_cryptomus_webhook(result)
         await bot.process_cryptomus_admin_alerts()
 
     asyncio.run(exercise())
     send.assert_awaited_once()
     text = send.call_args.kwargs["text"]
-    assert "<b>Problem:</b> Payment Verification Failed" in text
-    assert "<b>Paid:</b> N/A" in text
+    assert "CRYPTOMUS PAYMENT VERIFICATION PENDING" in text
+    assert "<b>Reported Paid:</b> 7.8 USDT" in text
+    assert "replacement promo or refund" in text
+    keyboard = send.call_args.kwargs["reply_markup"]
+    assert keyboard.inline_keyboard[0][0].callback_data == f"cmcheck:{record['uuid']}"
     assert "private diagnostics" not in text
+
+@pytest.mark.parametrize("settlement_path", ["callback", "admin"])
+def test_nonfinal_payment_later_credits_once_and_alerts_once(pg, monkeypatch, settlement_path):
+    record, verified = invoice()
+    record.update(kind="deposit", usd_amount=11.85, pay_amount="0.021085", pay_currency="BNB")
+    verified.update(payment_amount="0.021085", payer_currency="BNB")
+    available = verified | {"is_final": False}
+    send = AsyncMock()
+    monkeypatch.setattr(bot, "USE_DATABASE", True)
+    monkeypatch.setattr(bot, "ADMIN_IDS", {81})
+    monkeypatch.setattr(bot, "user_wallet", {23: 0.0})
+    monkeypatch.setattr(bot, "credited_topups", {})
+    monkeypatch.setattr(bot, "user_transactions", defaultdict(list))
+    monkeypatch.setattr(bot, "all_transactions", [])
+    monkeypatch.setattr(bot, "global_tx_id", 100)
+    monkeypatch.setattr(bot, "CRYPTOMUS_PROCESSED", set())
+    monkeypatch.setattr(bot, "CRYPTOMUS_PAYMENTS", {record["uuid"]: record})
+    monkeypatch.setattr(bot, "schedule_admin_topup_credit_alert", lambda _: None)
+    monkeypatch.setattr(bot, "app_instance", SimpleNamespace(bot=SimpleNamespace(send_message=send)))
+    monkeypatch.setattr(bot, "get_cryptomus_status", lambda _: {"result": available})
+    query = SimpleNamespace(message=SimpleNamespace(chat_id=81, reply_text=AsyncMock()))
+
+    async def exercise():
+        nonlocal available
+        # The signed webhook's paid flag cannot replace the authenticated lookup.
+        with pytest.raises(RuntimeError, match="could not be settled"):
+            await bot.handle_cryptomus_webhook(verified)
+        assert bot.user_wallet[23] == 0.0
+        await bot.run_cryptomus_admin_recheck(query, 81, record["uuid"])
+        assert "Verification Pending" in query.message.reply_text.await_args.args[0]
+        available = verified
+        if settlement_path == "callback":
+            await bot.handle_cryptomus_webhook(verified)
+        else:
+            await asyncio.gather(*(bot.run_cryptomus_admin_recheck(query, 81, record["uuid"]) for _ in range(3)))
+        await asyncio.gather(
+            bot.handle_cryptomus_webhook(verified),
+            bot.run_cryptomus_admin_recheck(query, 81, record["uuid"]),
+            bot.run_cryptomus_admin_recheck(query, 81, record["uuid"]),
+        )
+        await bot.process_cryptomus_admin_alerts()
+
+    asyncio.run(exercise())
+    assert bot.user_wallet[23] == 11.85
+    assert len(bot.all_transactions) == 1
+    assert database.load_state()["user_wallet"]["23"] == 11.85
+    admin_messages = [call.kwargs["text"] for call in send.await_args_list if call.kwargs.get("chat_id") == 81]
+    assert len(admin_messages) == 2
+    assert "Reported Paid:</b> 0.021085 BNB" in admin_messages[0]
+    assert "CRYPTOMUS PAYMENT VERIFICATION PENDING" in admin_messages[0]
+    assert "CRYPTOMUS PAYMENT CONFIRMED" in admin_messages[1]
+    assert "<b>Amount Credited:</b> $11.85" in admin_messages[1]
+
+
+def test_admin_recheck_rejects_non_admin_and_wrong_chat(monkeypatch):
+    from unittest.mock import Mock
+
+    lookup = Mock()
+    monkeypatch.setattr(bot, "get_cryptomus_status", lookup)
+    monkeypatch.setattr(bot, "ADMIN_IDS", {81})
+    for user_id, chat_id in ((82, 82), (81, -100)):
+        query = SimpleNamespace(message=SimpleNamespace(chat_id=chat_id, reply_text=AsyncMock()))
+        asyncio.run(bot.run_cryptomus_admin_recheck(query, user_id, "fixture"))
+        query.message.reply_text.assert_not_awaited()
+    lookup.assert_not_called()
+
+
+def test_invalid_webhook_signature_is_rejected_before_lookup(monkeypatch):
+    import io
+    import json
+    from unittest.mock import Mock
+
+    handler = object.__new__(bot.NowPaymentsWebhookHandler)
+    raw = json.dumps({"uuid": "fixture", "status": "paid", "sign": "invalid"}).encode()
+    handler.path = bot.CRYPTOMUS_WEBHOOK_PATH
+    handler.headers = {"Content-Length": str(len(raw))}
+    handler.rfile = io.BytesIO(raw)
+    handler._send_json = Mock()
+    route = AsyncMock()
+    monkeypatch.setattr(bot, "CRYPTOMUS_PAYMENT_API_KEY", "synthetic-signing-key")
+    monkeypatch.setattr(bot, "handle_cryptomus_webhook", route)
+    handler.do_POST()
+    assert handler._send_json.call_args.args[0] == 401
+    route.assert_not_called()
+
+@pytest.mark.parametrize(("change", "expected", "incident", "problem"), [
+    ({"payment_status": "confirm_check", "is_final": False}, "pending", "verification_pending", None),
+    ({"payment_amount": None}, "pending", "verification_pending", None),
+    ({"payer_currency": "BNB"}, "rejected", "payment_mismatch", "amount"),
+    ({"payment_amount": "7.00"}, "rejected", "payment_mismatch", "amount"),
+    ({"order_id": "other-order"}, "rejected", "payment_mismatch", "identity_mismatch"),
+    ({"payment_status": "fail"}, "rejected", "payment_failure", None),
+])
+def test_verification_alert_distinguishes_pending_and_rejected(shop, change, expected, incident, problem):
+    record, verified = invoice()
+    result = asyncio.run(bot.finalize_cryptomus_record(record, verified | change))
+    assert result == {expected: True}
+    assert not bot.all_orders
+    call = bot.alert_cryptomus_review.await_args
+    assert call.args[0] == incident
+    assert call.kwargs.get("problem_kind") == problem

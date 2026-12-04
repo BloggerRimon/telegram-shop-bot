@@ -88,22 +88,22 @@ class Seller3LiveTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         await bot.jero_reconcile_once(self.context.bot)
         self.assertEqual(len(self.admin_texts()), count)
 
-    async def test_all_rejections_notify_admin_and_refund_once(self):
+    async def test_all_rejections_notify_admin_and_retain_one_charge(self):
         for index, code in enumerate(("out_of_stock", "product_not_found", "rate_limited")):
             mapping = self.add_jero(product_id=str(20 + index))
             draft = await self.confirm(mapping)
             self.client.create_results.append(jero_api.JeroAPIError("rejected", code))
             before = bot.user_wallet[self.user_id]
             record = await bot.jero_confirm_draft(self.context, self.user_id, draft["id"])
-            self.assertEqual(bot.user_wallet[self.user_id], before)
+            self.assertEqual(bot.user_wallet[self.user_id], before - float(draft['total']))
             self.assertEqual(record["state"], "failed")
             self.assertIn(code, " ".join(self.admin_texts()))
             await bot.jero_after_update(self.context.bot, record)
-            self.assertEqual(bot.user_wallet[self.user_id], before)
+            self.assertEqual(bot.user_wallet[self.user_id], before - float(draft['total']))
             if code == "out_of_stock":
                 self.assertEqual(mapping["last_stock"], 0)
 
-    async def test_timeout_immediately_notifies_support_then_completion_notifies_success(self):
+    async def test_timeout_notifies_support_then_late_item_requires_admin_review(self):
         mapping = self.add_jero()
         draft = await self.confirm(mapping)
         self.client.create_results.append(jero_api.JeroAPIError("timeout", "timeout", retryable=True, order_may_exist=True))
@@ -111,11 +111,11 @@ class Seller3LiveTests(JeroBotBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["state"], "unknown")
         self.assertEqual(bot.user_wallet[self.user_id], 17.5)
         self.assertIn("API ORDER NEEDS SUPPORT", " ".join(self.admin_texts()))
-        self.assertIn(bot.SUPPORT_USERNAME, " ".join(self.texts()))
+        self.assertIn("Order Delivery Failed", " ".join(self.texts()))
         self.client.lookup_results.append(completed(["u|p"]))
         await bot.jero_reconcile_one(self.context.bot, record["external_order_id"])
-        self.assertEqual(record["state"], "completed")
-        self.assertIn("API Product Sold", " ".join(self.admin_texts()))
+        self.assertEqual(record["state"], "needs_review")
+        self.assertFalse(record["delivery_sent"])
         self.assertEqual(bot.user_wallet[self.user_id], 17.5)
 
     async def test_failed_admin_recipient_retries_without_duplicate_to_successful_recipient(self):

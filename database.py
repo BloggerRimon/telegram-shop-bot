@@ -244,6 +244,13 @@ def enqueue_cryptomus_admin_alert(payment_uuid, incident, admin_id, reason):
         return cur.fetchone() is not None
 
 
+def has_cryptomus_admin_alert(payment_uuid, incident):
+    with get_conn() as conn:
+        return conn.execute("""
+            SELECT 1 FROM cryptomus_admin_alerts WHERE payment_uuid=%s AND incident=%s LIMIT 1
+        """, (payment_uuid, incident)).fetchone() is not None
+
+
 def claim_cryptomus_admin_alert():
     with get_conn() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute("""

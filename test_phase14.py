@@ -529,8 +529,25 @@ class Phase14AsyncTests(Phase14StateMixin, unittest.IsolatedAsyncioTestCase):
             await bot.handle_callback(SimpleNamespace(callback_query=query), context)
         self.assertEqual(telegram_bot.send_message.await_count, 1)
         message = telegram_bot.send_message.await_args.args[1]
-        self.assertIn("Order Cancelled", message)
+        self.assertIn("WALLET REFUND COMPLETED", message)
         self.assertIn("New Wallet Balance", message)
+
+    async def test_wallet_refund_notification_failure_keeps_credit_and_does_not_retry(self):
+        order = self.buy_manual()["order"]
+        admin = self.admin_user()
+        bot.ensure_user(admin.id, admin)
+        before = bot.wallet_balance_usd(order["user_id"])
+        send = AsyncMock(side_effect=RuntimeError("Telegram response unavailable"))
+        context = SimpleNamespace(bot=SimpleNamespace(send_message=send))
+        query = SimpleNamespace(from_user=admin, answer=AsyncMock(), message=SimpleNamespace(),
+                                data=f"manual_fulfill_refund_{order['id']}")
+        with patch.object(bot, "save_bot_state_strict"), patch.object(bot, "send_inline_from_callback", new=AsyncMock()):
+            await bot.handle_callback(SimpleNamespace(callback_query=query), context)
+            await bot.handle_callback(SimpleNamespace(callback_query=query), context)
+        send.assert_awaited_once()
+        self.assertEqual(order["refund_customer_notice_status"], "failed")
+        self.assertEqual(bot.wallet_balance_usd(order["user_id"]), before + bot.wallet_usd(order["total"]))
+        self.assertEqual(order["payment_status"], "Refunded")
 
     async def test_unauthorized_manual_admin_callback_is_rejected(self):
         customer = SimpleNamespace(id=self.user_id, username="customer", first_name="Customer", last_name="", is_bot=False)
