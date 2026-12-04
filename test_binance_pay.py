@@ -226,3 +226,13 @@ def test_deposit_message_has_verified_name_two_buttons_and_no_minimum():
     assert "minimum" not in rendered.lower() and "maximum" not in rendered.lower()
     assert "18-digit" in rendered and NOTE in rendered
     assert len(ui.deposit_keyboard(intent).inline_keyboard[0]) == 2
+
+
+def test_new_payment_instructions_require_confirmed_production_connectivity(monkeypatch):
+    monkeypatch.setattr(pay, "can_lookup", lambda: True)
+    monkeypatch.delenv("BINANCE_PAY_NEW_PAYMENTS", raising=False)
+    assert not ui.payment_instructions_enabled()
+    monkeypatch.setenv("BINANCE_PAY_NEW_PAYMENTS", "1")
+    assert ui.payment_instructions_enabled()
+    monkeypatch.setattr(pay, "can_lookup", lambda: False)
+    assert not ui.payment_instructions_enabled()

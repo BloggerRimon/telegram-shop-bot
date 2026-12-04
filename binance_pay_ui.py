@@ -45,6 +45,10 @@ def customer_enabled(shop, user_id):
     ))
 
 
+def payment_instructions_enabled():
+    return os.getenv("BINANCE_PAY_NEW_PAYMENTS") == "1" and pay.can_lookup()
+
+
 def deposit_keyboard(intent=None, submitting=False):
     buttons = []
     if intent and not submitting:
@@ -285,9 +289,10 @@ async def callback(shop, update, context, data):
         await message.reply_text("This deposit request expired. Open Binance Pay again.")
         return
     shop.user_state[user_id] = {"step": "binance_order", "intent_id": intent["id"]}
+    accepting_payments = payment_instructions_enabled()
     prompt = await message.reply_text(
-        render_deposit(intent, receiver_name(), pay.can_lookup()), parse_mode="HTML",
-        reply_markup=deposit_keyboard(intent if pay.can_lookup() else None),
+        render_deposit(intent, receiver_name(), accepting_payments), parse_mode="HTML",
+        reply_markup=deposit_keyboard(intent if accepting_payments else None),
     )
     await asyncio.to_thread(store.remember_prompt, user_id, prompt.message_id, intent["id"])
 
