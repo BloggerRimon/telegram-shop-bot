@@ -1,0 +1,13 @@
+# Personal Binance Pay rollout
+
+Set `BINANCE_PAY_RECEIVER_UID` to the verified account UID in the existing Railway production service. The manual purchase instructions and the deposit interface read the same variable. An absent or invalid UID suppresses payment instructions for Binance. Set the variable and verify the production revision before exposing a payment screen.
+
+## Read-only credentials and pilot
+
+- After approval, use a fresh Binance HMAC API key with Enable Reading only. Store the key and secret as `BINANCE_PAY_API_KEY` and `BINANCE_PAY_API_SECRET` in Railway variables. Scope the key to the service's trusted egress IP if available. Keep the temporary investigation key out of Railway.
+- Set `BINANCE_PAY_PILOT_TELEGRAM_ID` to the pilot customer's Telegram ID. Leave `BINANCE_PAY_ACCEPT_DEPOSITS` and `BINANCE_PAY_AUTO_CREDIT` unset. Only that customer can open a deposit intent. The wallet cannot be credited during the pilot.
+- In the pilot's private chat, open Wallet → Top Up → Binance Pay. Copy the displayed UID and the complete, unique payment note. After payment approval, the pilot pays 1.00 USDT from a separate Binance account and enters that note in Binance Pay before confirming. Submit the payer receipt's Order ID. Do not send another payment if the first remains pending.
+- In the existing admin Deposits menu, open Binance Pay Reviews and search the submitted Order ID. Compare the receipt, authenticated receiver, sender UID, amount, timestamp and exact note. The claim should be recorded without a balance change. A second account's claim with a different intent note must remain unverified. Recheck runs the same lookup and does not bypass verification.
+- Keep live credits disabled until the note round-trip is proven, Binance provides reliable completion evidence for the personal transfer, and activation is explicitly approved. The observed response had no explicit per-payment status, so the implementation preserves review-only behavior even when the ownership note matches. Public review intake is separately controlled with `BINANCE_PAY_ACCEPT_DEPOSITS`; enable it only once operations can handle pending payments.
+
+Orders and canonical transaction IDs are independent unique credit keys. Both claims, the completed deposit history entry, and the authoritative wallet snapshot are committed in one PostgreSQL transaction. A stale snapshot aborts the claim. Pending claims made by different customers do not reserve either key. Eight-decimal provider amounts are retained exactly. Amounts that cannot be represented in the existing two-decimal wallet stay pending.

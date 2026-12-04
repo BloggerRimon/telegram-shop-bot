@@ -148,6 +148,9 @@ def init_db():
                 )
             """)
             cur.execute("CREATE TABLE IF NOT EXISTS wallet_operations (request_key TEXT PRIMARY KEY)")
+            from binance_pay_store import init_schema as init_binance_pay_schema
+
+            init_binance_pay_schema(cur)
             # Additive: once-only claims for supplier order transitions.
             cur.execute(
                 """

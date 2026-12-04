@@ -235,7 +235,7 @@ def deposit_amount_keyboard() -> InlineKeyboardMarkup:
 def payment_method_keyboard(prefix: str) -> InlineKeyboardMarkup:
     rows = [
         [
-            InlineKeyboardButton("🏦 Binance ID", callback_data=f"{prefix}_method_binance"),
+            InlineKeyboardButton("💛 Binance Pay · USDT", callback_data=f"{prefix}_method_binance"),
             InlineKeyboardButton("🏦 Bybit ID", callback_data=f"{prefix}_method_bybit"),
         ],
         [InlineKeyboardButton("💸 Crypto Address", callback_data=f"{prefix}_method_crypto")],

@@ -1,0 +1,150 @@
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+import binance_pay as pay
+import binance_pay_store as store
+import binance_pay_ui as ui
+import database
+from test_cryptomus_idempotency import pg  # Disposable schema fixture.
+
+
+ORDER = "180000000000000015"
+OTHER_ORDER = "180000000000000016"
+RECEIVER = "123456789"
+NOTE = "SL-123456789abcdef"
+TX = "P_A234TEST67890"
+
+
+def history():
+    return {"success": True, "code": "000000", "data": [{
+        "orderId": int(ORDER), "transactionId": TX, "orderType": "C2C", "currency": "USDT",
+        "status": "COMPLETED", "amount": "1.25", "totalPaymentFee": "0", "transactionTime": 2000, "note": NOTE,
+        "receiverInfo": {"binanceId": int(RECEIVER)}, "payerInfo": {"binanceId": 123456788},
+    }]}
+
+
+def validate(payload):
+    return pay.validate_history(payload, ORDER, RECEIVER, NOTE, 1000, 3000, 4000)
+
+
+def test_exact_large_order_id_and_amount():
+    actual = validate(history())
+    assert actual == pay.Verification("ownership_verified", TX, Decimal("1.25"), "123456788", 2000, True, True)
+
+
+@pytest.mark.parametrize("changes,status", [
+    ({"orderId": float(ORDER)}, "history_incomplete"),
+    ({"orderId": OTHER_ORDER}, "not_found"),
+    ({"receiverInfo": {"binanceId": "123456788"}}, "payment_inconclusive"),
+    ({"currency": "USDC"}, "payment_inconclusive"),
+    ({"amount": "-1.25"}, "payment_inconclusive"),
+    ({"amount": "NaN"}, "payment_inconclusive"),
+    ({"totalPaymentFee": "0.01"}, "payment_inconclusive"),
+    ({"transactionId": None}, "payment_inconclusive"),
+    ({"status": "PENDING"}, "payment_inconclusive"),
+    ({"status": {}}, "payment_inconclusive"),
+    ({"payerInfo": {}}, "payment_inconclusive"),
+    ({"note": "copied receipt order"}, "ownership_pending"),
+    ({"note": "é"}, "ownership_pending"),
+    ({"transactionTime": 999}, "ownership_pending"),
+])
+def test_verification_fails_closed(changes, status):
+    payload = history()
+    payload["data"][0].update(changes)
+    actual = validate(payload)
+    assert actual.status == status
+    assert not actual.ownership_verified
+
+
+def test_history_without_explicit_finality_remains_review_only(monkeypatch):
+    payload = history()
+    del payload["data"][0]["status"]
+    result = validate(payload)
+    assert result.ownership_verified and not result.payment_final
+    monkeypatch.setenv("BINANCE_PAY_AUTO_CREDIT", "1")
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_UID", RECEIVER)
+    assert ui.credit_if_active(SimpleNamespace(), {
+        "receiver_uid": RECEIVER, "status": result.status, "payment_final": result.payment_final,
+    }) is None
+
+
+def test_ambiguous_and_unknown_history():
+    payload = history()
+    payload["data"].append(deepcopy(payload["data"][0]))
+    assert validate(payload).status == "ambiguous"
+    payload["data"] = [{"orderId": OTHER_ORDER}] * 100
+    assert validate(payload).status == "history_incomplete"
+    del payload["data"][0]["orderId"]
+    assert validate(payload).status == "history_incomplete"
+
+
+def test_api_signing_and_timeout(monkeypatch):
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_UID", RECEIVER)
+    monkeypatch.setenv("BINANCE_PAY_API_KEY", "test-id")
+    monkeypatch.setenv("BINANCE_PAY_API_SECRET", "test-secret")
+    monkeypatch.setattr(pay, "time", lambda: 4)
+    clock = Mock(status_code=200, json=lambda: {"serverTime": 4000})
+    response = Mock(status_code=200, json=history)
+    get = Mock(side_effect=[clock, response, pay.requests.Timeout()])
+    monkeypatch.setattr(pay.requests, "get", get)
+    assert pay.lookup(ORDER, RECEIVER, NOTE, 1000, 3000).ownership_verified
+    args, kwargs = get.call_args.args, get.call_args.kwargs
+    assert "/sapi/v1/pay/transactions?" in args[0] and "&signature=" in args[0]
+    assert kwargs["headers"] == {"X-MBX-APIKEY": "test-id"}
+    assert pay.lookup(ORDER, RECEIVER, NOTE, 1000, 3000).status == "api_unavailable"
+
+
+def test_auto_credit_is_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("BINANCE_PAY_AUTO_CREDIT", raising=False)
+    assert ui.credit_if_active(SimpleNamespace(), None) is None
+
+
+def test_native_copy_button_payload():
+    kb = ui.deposit_keyboard({"receiver_uid": RECEIVER, "note": NOTE, "id": 1})
+    assert kb.inline_keyboard[0][0].to_dict()["copy_text"] == {"text": RECEIVER}
+
+
+def test_two_claimants_can_submit_but_only_one_verified_credit_commits(pg):
+    first = store.open_intent(1, RECEIVER)
+    second = store.open_intent(2, RECEIVER)
+    assert first["note"] != second["note"]
+    assert store.open_intent(1, RECEIVER)["id"] == first["id"]
+    assert store.submit(first["id"], 2, ORDER)[0] == "expired"
+    assert store.submit(first["id"], 1, ORDER)[0] == "submitted"
+    assert store.submit(first["id"], 1, ORDER)[0] == "existing"
+    assert store.submit(second["id"], 2, ORDER)[0] == "submitted"
+    positive = validate(history())
+    ready = []
+    for claim in (first, second):
+        checking = store.begin_check(claim["id"])
+        assert store.begin_check(claim["id"]) is None
+        ready.append(store.finish_check(checking, positive))
+    with ThreadPoolExecutor(2) as pool:
+        outcomes = list(pool.map(lambda x: store.commit_credit(x[1], 400 + x[0], {"credit": x[0]}), enumerate(ready)))
+    assert sorted(outcomes) == [False, True]
+    assert store.submit(store.open_intent(3, RECEIVER)["id"], 3, ORDER)[0] == "used"
+    with database.get_conn() as conn:
+        assert conn.execute("SELECT count(*) FROM binance_pay_credits").fetchone()[0] == 1
+
+
+def test_rollback_and_canonical_id_alias_protection(pg, monkeypatch):
+    successful = validate(history())
+    def prepare(user, order):
+        intent = store.open_intent(user, RECEIVER)
+        assert store.submit(intent["id"], user, order)[0] == "submitted"
+        return store.finish_check(store.begin_check(intent["id"]), successful)
+    first = prepare(1, ORDER)
+    other = prepare(2, OTHER_ORDER)
+    with monkeypatch.context() as inner:
+        inner.setattr(database, "_write_state", Mock(side_effect=RuntimeError("snapshot unavailable")))
+        with pytest.raises(RuntimeError, match="snapshot unavailable"):
+            store.commit_credit(first, 1, {})
+    assert store.history(intent_id=first["id"])[0]["status"] == "ownership_verified"
+    assert store.commit_credit(first, 1, {"wallet": "test"})
+    assert not store.commit_credit(other, 2, {"wallet": "duplicate"})
+    assert store.history(intent_id=other["id"])[0]["already_credited"]

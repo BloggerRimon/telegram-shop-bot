@@ -40,6 +40,8 @@ from telegram.ext import (
     filters,
 )
 import payment as paymod
+import binance_pay
+import binance_pay_ui
 import crypto_verify as cv
 import wallet_checker as wc
 import jero_api
@@ -107,7 +109,6 @@ SELLER_API_WEBHOOK_SECRET = os.getenv("SELLER_API_WEBHOOK_SECRET", "").strip()
 
 SELLER_API_PROVIDER_SLOTS = ("default", "2", "3", "4", "5")
 
-BINANCE_ID = "828543482"
 BYBIT_ID = "199582741"
 
 # 🔐 API KEYS (Railway Variables / Environment থেকে নাও)
@@ -8891,12 +8892,14 @@ def deposit_amount_keyboard(back_callback: str = "user_back_to_dashboard", style
             style=("danger" if back_callback in {"user_dashboard", "user_back_to_dashboard"} else "primary") if styled else None,
         )],
     ]
+    if binance_pay_ui.customer_enabled(sys.modules[__name__], user_id):
+        rows.insert(0, [InlineKeyboardButton("💛 Binance Pay · USDT", callback_data="bpay:open")])
     return InlineKeyboardMarkup(rows)
 
 
 def payment_method_keyboard(prefix: str, styled: bool = False, user_id: int = None) -> InlineKeyboardMarkup:
     rows = [
-        [make_styled_inline_button("🏦 Binance ID", callback_data=f"{prefix}_method_binance", style="success" if styled else None)],
+        [make_styled_inline_button("💛 Binance Pay · USDT", callback_data=f"{prefix}_method_binance", style="success" if styled else None)],
         [make_styled_inline_button("💸 Crypto Address", callback_data=f"{prefix}_method_crypto", style="primary" if styled else None)],
         [make_styled_inline_button(f"⬅️ {t(user_id, 'back')}", callback_data=f"{prefix}_back", style="primary" if styled else None)],
     ]
@@ -9527,6 +9530,7 @@ def deposits_admin_keyboard() -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("⏳ Pending Manual Deposits", callback_data="deposits_pending_manual")],
         [InlineKeyboardButton("📋 All Deposits", callback_data="deposits_all")],
+        [InlineKeyboardButton("💛 Binance Pay Reviews", callback_data="bpay:admin")],
         [InlineKeyboardButton("🔎 User ID Search", callback_data="deposits_user_search")],
         [InlineKeyboardButton("☑️ Confirm / Reject Deposit", callback_data="deposits_pick_menu")],
         [InlineKeyboardButton("⬅️ Close", callback_data="deposits_close")],
@@ -17612,6 +17616,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     step = state.get("step", "main")
     message_chat_id = getattr(getattr(update, "effective_chat", None), "id", getattr(update.message, "chat_id", None))
 
+    if step in {"binance_order", "binance_admin_search"} and text != "Menu":
+        try:
+            await binance_pay_ui.text_step(sys.modules[__name__], update, context, state, text)
+        except Exception as exc:
+            print(f"[binance pay] submission failed: {type(exc).__name__}")
+            await update.message.reply_text("Binance Pay could not finish this check. You can retry from Binance Pay.")
+        return
+
     if user_mode[user_id] != "admin" and text == "Menu":
         enter_client_mode(user_id)
         await send_user_dashboard(update.message)
@@ -19198,6 +19210,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     ensure_user(user_id, query.from_user)
+
+    if data.startswith("bpay:") or data == "dep_method_binance":
+        try:
+            await binance_pay_ui.callback(sys.modules[__name__], update, context, data)
+        except Exception as exc:
+            print(f"[binance pay] request failed: {type(exc).__name__}")
+            await query.message.reply_text("Binance Pay could not load. Please try again later.")
+        return
 
     if data == "noop":
         return
@@ -22946,8 +22966,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "buy_method_binance":
+        uid = binance_pay.receiver_uid()
         state = user_state[user_id]
-        await send_inline_from_callback(query, render_buy_manual_payment_text(state["product_id"], state["qty"], state["total"], "Binance ID", BINANCE_ID, user_id), final_manual_keyboard("buymanual", user_id))
+        if not uid or not all(field in state for field in ("product_id", "qty", "total")):
+            await query.message.reply_text("Binance Pay is unavailable for this purchase. Please choose another payment method.")
+            return
+        await send_inline_from_callback(query, render_buy_manual_payment_text(state["product_id"], state["qty"], state["total"], "Binance UID", uid, user_id), final_manual_keyboard("buymanual", user_id))
         return
 
     if data == "buy_method_bybit":
@@ -23083,19 +23107,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             render_deposit_text(user_id),
             deposit_amount_keyboard(user_id=user_id),
             deposit_amount_keyboard(styled=False, user_id=user_id),
-        )
-        return
-
-    if data == "dep_method_binance":
-        amount = user_state.get(user_id, {}).get("amount")
-        if amount is None:
-            await query.answer("Please start a new deposit request.", show_alert=True)
-            return
-        await send_user_inline_with_style_fallback(
-            query,
-            render_manual_payment_text(amount, "Binance ID", BINANCE_ID, user_id),
-            deposit_manual_keyboard(user_id=user_id),
-            deposit_manual_keyboard(styled=False, user_id=user_id),
         )
         return
 
