@@ -1,11 +1,19 @@
 """PostgreSQL storage for Binance Pay intents, verification and wallet claims."""
 import secrets
+import string
 from contextlib import contextmanager
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 import database
+
+
+NOTE_ALPHABET = string.ascii_uppercase + string.digits
+
+
+def generate_note():
+    return "".join(secrets.choice(NOTE_ALPHABET) for _ in range(8))
 
 
 def init_schema(cur):
@@ -81,12 +89,17 @@ def open_intent(user_id, uid, expected_amount=None):
         intent = cur.fetchone()
         if intent:
             return intent
-        cur.execute("""
-            INSERT INTO binance_pay_intents (user_id, receiver_uid, note, expected_amount, expires_at)
-            VALUES (%s, %s, %s, %s, NOW() + %s::interval) RETURNING *
-        """, (user_id, uid, "SL-" + secrets.token_hex(16), expected_amount,
-              "15 minutes" if expected_amount is not None else "1 hour"))
-        return cur.fetchone()
+        for _ in range(10):
+            cur.execute("""
+                INSERT INTO binance_pay_intents (user_id, receiver_uid, note, expected_amount, expires_at)
+                VALUES (%s, %s, %s, %s, NOW() + %s::interval)
+                ON CONFLICT (note) DO NOTHING RETURNING *
+            """, (user_id, uid, generate_note(), expected_amount,
+                  "15 minutes" if expected_amount is not None else "1 hour"))
+            intent = cur.fetchone()
+            if intent:
+                return intent
+        raise RuntimeError("Could not allocate a unique Binance Pay note")
 
 
 def submit(intent_id, user_id, order_id):

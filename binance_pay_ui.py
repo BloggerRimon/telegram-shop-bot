@@ -316,7 +316,7 @@ async def callback(shop, update, context, data):
                 shop.user_state[user_id] = {"step": "binance_admin_approve", "intent_id": claim_id}
                 await message.reply_text(
                     f"Open Binance Pay History for Order ID {rows[0]['order_id']}. Confirm it is completed "
-                    "and matches the amount, currency and payer in this claim. Reply with the exact SL- reference "
+                    "and matches the amount, currency and payer in this claim. Reply with the exact payment Note "
                     "visible on Binance's receipt. Your reply approves the wallet credit. "
                     "Do not use a customer-supplied reference or screenshot."
                 )
@@ -410,8 +410,8 @@ async def text_step(shop, update, context, state, text):
     if state["step"] == "binance_admin_approve":
         if not shop.is_admin(user_id) or not shop.USE_DATABASE:
             return
-        if not re.fullmatch(r"SL-[a-f0-9]{32}", text):
-            await message.reply_text("Enter the exact SL- reference from the completed Binance receipt.")
+        if not re.fullmatch(r"(?:[A-Z0-9]{8}|SL-[a-f0-9]{32})", text):
+            await message.reply_text("Enter the exact Note from the completed Binance receipt.")
             return
         rows = await asyncio.to_thread(store.history, intent_id=state["intent_id"])
         if rows and rows[0]["already_credited"]:

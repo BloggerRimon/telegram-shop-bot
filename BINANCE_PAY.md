@@ -3,9 +3,11 @@
 The existing Railway production service uses `BINANCE_PAY_RECEIVER_UID` and
 `BINANCE_PAY_RECEIVER_NAME` for the verified recipient. Manual purchase
 instructions read the same UID. The Binance Pay screen starts a private,
-15-minute amount-bound intent and asks the payer to put its random SL- reference in the
+15-minute amount-bound intent and asks the payer to put its random eight-character uppercase alphanumeric Note in the
 Binance payment note. Verify Payment looks up the exact note in signed
 Pay history. The customer can also reply with the 18-digit receipt Order ID.
+The database reserves each note permanently, including after expiry, cancellation
+or credit. Existing longer notes still work for their original intents.
 Expiry or cancellation does not discard the intent or its evidence. Payments
 sent after the deadline stay in admin review. No QR is generated because the
 personal Pay API documents no programmatic QR creation endpoint.
@@ -31,7 +33,7 @@ Open Deposits → Binance Pay Reviews. Recheck the submitted Order ID if the API
 lookup is missing, stale or temporarily unavailable. Compare the fresh API
 match against the completed incoming record in the receiving Binance account.
 Confirm the same Order ID, receiver, amount, currency, timestamp and payer. On
-Approve, enter the full SL- reference observed on the official completed
+Approve, enter the exact Note observed on the official completed
 receipt. That entry attests to completion and confirms the reference belongs
 to the bot's original deposit intent. Customer-supplied evidence is
 insufficient. The admin cannot approve their own claim. An API record with

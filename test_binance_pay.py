@@ -16,7 +16,7 @@ from test_cryptomus_idempotency import pg  # Disposable schema fixture.
 ORDER = "180000000000000015"
 OTHER_ORDER = "180000000000000016"
 RECEIVER = "123456789"
-NOTE = "SL-123456789abcdef"
+NOTE = "AKCTGS13"
 TX = "P_A234TEST67890"
 
 
@@ -280,7 +280,8 @@ def test_amount_intent_note_binding_expiry_and_cancel(pg):
     amount = Decimal("1.25")
     intent = store.open_intent(123, RECEIVER, amount)
     assert intent["expires_at"] - intent["created_at"] == timedelta(minutes=15)
-    assert len(intent["note"]) == 35
+    assert len(intent["note"]) == 8
+    assert set(intent["note"]) <= set(store.NOTE_ALPHABET)
     assert store.open_intent(123, RECEIVER, amount)["id"] == intent["id"]
     other = store.open_intent(124, RECEIVER, amount)
     assert other["note"] != intent["note"]
@@ -369,3 +370,65 @@ def test_customer_lookup_throttle_applies_across_intents(pg):
     second = store.open_intent(123, RECEIVER, Decimal("10"))
     assert store.begin_check(first["id"], user_id=123)
     assert store.begin_check(second["id"], user_id=123) is None
+
+
+def test_notes_remain_reserved_after_expiry_and_credit(pg, monkeypatch):
+    expected = Decimal("1.25")
+    generated = iter(["AKCTGS13", "AKCTGS13", "QWERTY42", "QWERTY42", "ABCD1234"])
+    monkeypatch.setattr(store, "generate_note", lambda: next(generated))
+    expired = store.open_intent(121, RECEIVER, expected)
+    store.close_intent(121, expired["id"])
+    replacement = store.open_intent(121, RECEIVER, expected)
+    assert expired["note"] == "AKCTGS13"
+    assert replacement["note"] == "QWERTY42"
+    checked = store.begin_check(replacement["id"], user_id=121)
+    paid_at = int(replacement["created_at"].timestamp() * 1000) + 1
+    paid = store.finish_check(checked, pay.Verification(
+        "ownership_verified", TX, expected, "123456788", paid_at, True, True, ORDER,
+    ))
+    assert store.commit_credit(paid, 1, {"test_wallet": "1.25"})
+    third = store.open_intent(122, RECEIVER, expected)
+    assert third["note"] == "ABCD1234"
+    with database.get_conn() as conn:
+        reserved = conn.execute("SELECT note FROM binance_pay_intents ORDER BY id").fetchall()
+    assert reserved == [("AKCTGS13",), ("QWERTY42",), ("ABCD1234",)]
+
+
+def test_same_note_collision_is_retried_across_customers(pg, monkeypatch):
+    from threading import Barrier, Lock, local
+
+    gate = Barrier(2, timeout=8)
+    state = local()
+    lock = Lock()
+    alternatives = iter(["ABCDEF12", "ZYXW9876"])
+
+    def collide_once():
+        if not getattr(state, "collided", False):
+            state.collided = True
+            gate.wait()
+            return "AKCTGS13"
+        with lock:
+            return next(alternatives)
+
+    monkeypatch.setattr(store, "generate_note", collide_once)
+    with ThreadPoolExecutor(2) as pool:
+        intents = list(pool.map(lambda user: store.open_intent(user, RECEIVER, Decimal("5.00")), (101, 102)))
+    notes = {row["note"] for row in intents}
+    assert len(notes) == 2 and "AKCTGS13" in notes
+
+
+@pytest.mark.parametrize("note", ["AKCTGS13", "SL-" + "a" * 32])
+def test_admin_review_accepts_short_and_legacy_notes_without_rewriting_them(monkeypatch, note):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    reviewed = Mock(return_value=(Decimal("0"), Decimal("1.25")))
+    monkeypatch.setattr(ui, "credit_if_active", reviewed)
+    claim = {"already_credited": False}
+    monkeypatch.setattr(store, "history", Mock(return_value=[claim]))
+    shop = SimpleNamespace(USE_DATABASE=True, is_admin=lambda user: user == 42, user_state={42: {}})
+    msg = SimpleNamespace(chat_id=42, reply_text=AsyncMock())
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=42), message=msg)
+    asyncio.run(ui.text_step(shop, update, SimpleNamespace(),
+                             {"step": "binance_admin_approve", "intent_id": 1}, note))
+    reviewed.assert_called_once_with(shop, claim, reviewer=42, observed_note=note)
