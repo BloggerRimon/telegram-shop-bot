@@ -146,11 +146,12 @@ def retryable_checks():
     with cursor() as cur:
         cur.execute("""
             SELECT * FROM binance_pay_intents
-            WHERE status IN ('api_unavailable', 'not_found', 'checking')
+            WHERE status IN ('awaiting_order', 'pending', 'api_unavailable', 'not_found',
+                             'checking', 'ownership_verified')
               AND expected_amount IS NOT NULL
-              AND checked_at <= NOW() - INTERVAL '120 seconds'
+              AND (checked_at IS NULL OR checked_at <= NOW() - INTERVAL '120 seconds')
               AND expires_at >= NOW() - INTERVAL '1 hour'
-            ORDER BY checked_at, id LIMIT 5
+            ORDER BY COALESCE(checked_at, created_at), id LIMIT 5
         """)
         return cur.fetchall()
 

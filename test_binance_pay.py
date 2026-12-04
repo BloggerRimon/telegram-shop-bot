@@ -354,6 +354,8 @@ def test_amount_payment_screen_uses_native_copy_and_verify_without_a_qr(monkeypa
     store.open_intent.assert_called_once_with(123, RECEIVER, Decimal("5"))
     text = message.reply_text.await_args.args[0]
     assert "5.00 USDT" in text and "15 minutes" in text and "SupremeLeaderShop" in text
+    assert "automatically" in text and "Order ID" not in text
+    assert shop.user_state[123] == {"step": "binance_menu"}
     keys = message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
     assert keys[0][0].to_dict()["copy_text"] == {"text": RECEIVER}
     assert keys[0][1].to_dict()["copy_text"] == {"text": NOTE}
@@ -391,10 +393,7 @@ def test_signed_render_retry_credits_only_the_intent_owner_once(pg, monkeypatch)
     monkeypatch.setenv("BINANCE_PAY_API_KEY", "fake-read-only-key")
     monkeypatch.setenv("BINANCE_PAY_API_SECRET", "fake-binance-secret")
     intent = store.open_intent(123, RECEIVER, Decimal("1.25"))
-    bad = store.open_intent(456, RECEIVER, Decimal("1.25"))
-    status, claim = store.submit(intent["id"], 123, ORDER)
-    assert status == "submitted"
-    wrong_claim = store.submit(bad["id"], 456, ORDER)[1]
+    assert [row["id"] for row in store.retryable_checks()] == [intent["id"]]
     payload = history()
     created = int(intent["created_at"].timestamp() * 1000)
     payload["data"][0].update(note=intent["note"], transactionTime=created + 50)
@@ -409,10 +408,14 @@ def test_signed_render_retry_credits_only_the_intent_owner_once(pg, monkeypatch)
     def exchange(url, *, data, headers, **kwargs):
         from contextlib import nullcontext
         from io import BytesIO
+        import json
 
         signed = headers["X-Pay-Signature"]
         key = verifier.verifier_key()
         now = int(verifier.time())
+        request = json.loads(data)
+        if request["note"] == intent["note"]:
+            assert request["order"] is None
         assert verifier.verify_request(key, data + b" ", signed, nonces, now) is None
         body, proof = verifier.verify_request(key, data, signed, nonces, now)
         assert verifier.verify_request(key, data, signed, nonces, now) is None
@@ -428,17 +431,22 @@ def test_signed_render_retry_credits_only_the_intent_owner_once(pg, monkeypatch)
         user_wallet=wallet, _json_safe=lambda state: state, build_state_snapshot=lambda: {"wallet": wallet},
         add_transaction_record=Mock(return_value={"id": 61235}), discard_wallet_records=Mock(),
     )
-    assert asyncio.run(ui.check_claim(shop, claim, 123))["status"] == "api_unavailable"
+    context = SimpleNamespace(job=SimpleNamespace(data=shop))
+    asyncio.run(ui.retry_job(context))
+    assert store.history(intent_id=intent["id"])[0]["status"] == "api_unavailable"
     assert wallet[123] == 4.00 and not store.retryable_checks()
     mock_post.side_effect = exchange
+    bad = store.open_intent(456, RECEIVER, Decimal("1.25"))
+    wrong_claim = store.submit(bad["id"], 456, ORDER)[1]
     assert asyncio.run(ui.check_claim(shop, wrong_claim, 456))["status"] == "ownership_conflict"
     with store.cursor() as cur:
         cur.execute("UPDATE binance_pay_intents SET checked_at=NOW()-INTERVAL '121 seconds', status='checking' WHERE id=%s",
                     (intent["id"],))
-    asyncio.run(ui.retry_job(SimpleNamespace(job=SimpleNamespace(data=shop))))
+    asyncio.run(ui.retry_job(context))
     assert wallet == {123: 5.25, 456: 0.00}
-    assert store.history(intent_id=intent["id"])[0]["status"] == "credited"
-    assert asyncio.run(ui.check_claim(shop, claim, 123)) is None
+    credited = store.history(intent_id=intent["id"])[0]
+    assert credited["status"] == "credited" and credited["order_id"] == ORDER
+    assert asyncio.run(ui.check_claim(shop, intent, 123)) is None
     shop.add_transaction_record.assert_called_once()
     with store.cursor() as cur:
         cur.execute("SELECT count(*) AS credits FROM binance_pay_credits")

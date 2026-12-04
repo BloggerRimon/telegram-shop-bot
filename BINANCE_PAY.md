@@ -5,7 +5,9 @@ The existing Railway production service uses `BINANCE_PAY_RECEIVER_UID` and
 instructions read the same UID. The Binance Pay screen starts a private,
 15-minute amount-bound intent and asks the payer to put its random eight-character uppercase alphanumeric Note in the
 Binance payment note. Verify Payment looks up the exact note in signed
-Pay history. The customer can also reply with the 18-digit receipt Order ID.
+Pay history. Railway also checks amount-bound intents automatically, using the
+verified Order ID internally. The paused-payment review screen still accepts
+receipt Order IDs for payments already sent.
 The database reserves each note permanently, including after expiry, cancellation
 or credit. Existing longer notes still work for their original intents.
 Expiry or cancellation does not discard the intent or its evidence. Payments

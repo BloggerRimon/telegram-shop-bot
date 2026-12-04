@@ -15,6 +15,7 @@ import binance_pay_store as store
 
 LOG = logging.getLogger(__name__)
 USED = "❌ This Binance Pay Order ID has already been used."
+NOTE_CREDITED = "✅ This Binance Pay payment has already been credited."
 PENDING = "⏳ Binance Pay verification pending. Your wallet has not been credited."
 UNAVAILABLE = "Binance Pay deposits are currently unavailable."
 STATUS = {
@@ -115,7 +116,7 @@ def render_deposit(intent, name, accepting_payments):
                 "<b>How to Pay</b>\n"
                 "1. Open Binance → Pay → Send.\n"
                 "2. Enter the UID, exact amount and note.\n"
-                "3. Pay, then tap <b>Verify Payment</b> or reply with the 18-digit Order ID."
+                "3. Pay in Binance. We’ll check for your payment automatically."
                 + confirmation)
     return (header + f"<b>Note:</b> <code>{intent['note']}</code>\n\n"
             "Send USDT with this note. Then reply with your 18-digit Order ID.")
@@ -162,6 +163,13 @@ def success_notice(row, before, after):
 def describe(row, admin=False):
     credited = row.get("already_credited") or row["status"] in {"credited", "used"}
     status = "Already credited" if credited else STATUS.get(row["status"], "Pending Admin Review")
+    if not admin and not credited and row.get("expected_amount") is not None and not row["order_id"]:
+        status = {
+            "awaiting_order": "Awaiting payment",
+            "not_found": "Awaiting payment",
+            "checking": "Checking payment",
+            "api_unavailable": "Verification pending",
+        }.get(row["status"], status)
     reference = row["order_id"] or f"Intent #{row['id']}"
     text = f"{reference} · {status}"
     if row.get("amount") is not None:
@@ -370,16 +378,15 @@ async def callback(shop, update, context, data):
             await message.reply_text("This Binance Pay request is unavailable.")
             return
         if intent["status"] in {"credited", "used"}:
-            await message.reply_text(USED)
+            await message.reply_text(NOTE_CREDITED)
             return
         checked = await check_claim(shop, intent, user_id)
         if checked and checked["status"] in {"credited", "used"}:
             if checked["status"] == "used":
-                await message.reply_text(USED)
+                await message.reply_text(NOTE_CREDITED)
             return
-        shop.user_state[user_id] = {"step": "binance_order", "intent_id": intent["id"]}
         await message.reply_text(
-            PENDING + "\nIf you already paid, you can submit the 18-digit Order ID. Do not pay again.",
+            PENDING + "\nWe’ll check again automatically.",
         )
         return
     if payment_instructions_enabled():
@@ -410,10 +417,9 @@ async def callback(shop, update, context, data):
 
 async def show_payment_intent(shop, message, user_id, amount):
     intent = await asyncio.to_thread(store.open_intent, user_id, pay.receiver_uid(), amount)
-    shop.user_state[user_id] = {"step": "binance_order", "intent_id": intent["id"]}
-    prompt = await message.reply_text(render_deposit(intent, receiver_name(), True), parse_mode="HTML",
-                                      reply_markup=deposit_keyboard(intent))
-    await asyncio.to_thread(store.remember_prompt, user_id, prompt.message_id, intent["id"])
+    shop.user_state[user_id] = {"step": "binance_menu"}
+    await message.reply_text(render_deposit(intent, receiver_name(), True), parse_mode="HTML",
+                             reply_markup=deposit_keyboard(intent))
 
 
 async def text_step(shop, update, context, state, text):
@@ -474,6 +480,6 @@ async def text_step(shop, update, context, state, text):
 async def replied_intent(shop, message, user_id):
     reply = message.reply_to_message
     if (not shop.USE_DATABASE or message.chat_id != user_id
-            or not (reply.text or "").startswith(("💛 USDT Deposit via Binance Pay", "💛 BINANCE PAY · USDT"))):
+            or not (reply.text or "").startswith("💛 USDT Deposit via Binance Pay")):
         return None
     return await asyncio.to_thread(store.prompt_intent, user_id, reply.message_id)
