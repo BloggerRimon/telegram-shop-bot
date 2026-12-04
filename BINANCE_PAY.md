@@ -3,8 +3,12 @@
 The existing Railway production service uses `BINANCE_PAY_RECEIVER_UID` and
 `BINANCE_PAY_RECEIVER_NAME` for the verified recipient. Manual purchase
 instructions read the same UID. The Binance Pay screen starts a private,
-one-hour intent and asks the payer to put its random SL- reference in the
-Binance payment note. The customer can reply with the 18-digit receipt Order ID.
+15-minute amount-bound intent and asks the payer to put its random SL- reference in the
+Binance payment note. Verify Payment looks up the exact note in signed
+Pay history. The customer can also reply with the 18-digit receipt Order ID.
+Expiry or cancellation does not discard the intent or its evidence. Payments
+sent after the deadline stay in admin review. No QR is generated because the
+personal Pay API documents no programmatic QR creation endpoint.
 
 ## Production configuration
 
@@ -15,9 +19,11 @@ Binance payment note. The customer can reply with the 18-digit receipt Order ID.
   missing, the screen accepts previously paid Order IDs while pausing payment
   instructions. `BINANCE_PAY_PILOT_TELEGRAM_ID` can restrict a pilot when
   public intake is off.
-- Keep `BINANCE_PAY_AUTO_CREDIT=0` until live testing establishes that the note
-  survives in authenticated API results, the provider confirms completion, and
-  activation is explicitly approved.
+- Keep `BINANCE_PAY_NEW_PAYMENTS=0` and `BINANCE_PAY_AUTO_CREDIT=0` until Binance
+  authorizes the account use case and production region and the signed API works.
+  Keep `BINANCE_PAY_NOTE_VERIFIED` and `BINANCE_PAY_COMPLETION_VERIFIED` unset until
+  a controlled pilot proves exact sender note and reliable completion evidence.
+  All four gates must be enabled explicitly for unattended credit.
 
 ## Admin review
 

@@ -27,6 +27,7 @@ class Verification:
     transaction_time: int | None = None
     ownership_verified: bool = False
     payment_final: bool = False
+    order_id: str | None = None
 
 
 def receiver_uid():
@@ -50,13 +51,23 @@ def as_amount(value):
     return Decimal(value) if AMOUNT.fullmatch(value) else None
 
 
-def validate_history(payload, order, receiver, note, created_ms, expires_ms, now_ms):
+def matches_note(value, note):
+    return (isinstance(value, str) and value.isascii() and isinstance(note, str)
+            and bool(note) and note.isascii() and hmac.compare_digest(value, note))
+
+
+def validate_history(payload, order, receiver, note, created_ms, expires_ms, now_ms, expected_amount=None):
     if not isinstance(payload, dict) or payload.get("success") is not True or payload.get("code") != "000000":
         return Verification("api_unavailable")
     rows = payload.get("data")
     if not isinstance(rows, list) or len(rows) > 100:
         return Verification("api_unavailable")
-    matches = [row for row in rows if isinstance(row, dict) and as_identifier(row.get("orderId")) == order]
+    if order is None and (expected_amount is None or not note or len(rows) == 100):
+        return Verification("history_incomplete")
+    matches = [
+        row for row in rows if isinstance(row, dict)
+        and (as_identifier(row.get("orderId")) == order if order is not None else matches_note(row.get("note"), note))
+    ]
     if not matches:
         if len(rows) == 100 or any(not isinstance(row, dict) or not ORDER_ID.fullmatch(as_identifier(row.get("orderId"))) for row in rows):
             return Verification("history_incomplete")
@@ -64,6 +75,7 @@ def validate_history(payload, order, receiver, note, created_ms, expires_ms, now
     if len(matches) != 1:
         return Verification("ambiguous")
     row = matches[0]
+    verified_order = as_identifier(row.get("orderId"))
     payer = row.get("payerInfo")
     recipient = row.get("receiverInfo")
     payment_id = row.get("transactionId")
@@ -73,7 +85,8 @@ def validate_history(payload, order, receiver, note, created_ms, expires_ms, now
     payer_uid = as_identifier(payer.get("binanceId")) if isinstance(payer, dict) else ""
     final_states = ("COMPLETED", "SUCCESS", "SUCCESSFUL")
     if (
-        row.get("orderType") != "C2C" or row.get("currency") != "USDT"
+        not ORDER_ID.fullmatch(verified_order)
+        or row.get("orderType") != "C2C" or row.get("currency") != "USDT"
         or not isinstance(recipient, dict) or as_identifier(recipient.get("binanceId")) != receiver
         or not isinstance(payment_id, str) or not TRANSACTION_ID.fullmatch(payment_id)
         or type(paid_ms) is not int or not now_ms - LOOKBACK_MS <= paid_ms <= now_ms
@@ -84,20 +97,30 @@ def validate_history(payload, order, receiver, note, created_ms, expires_ms, now
         return Verification("payment_inconclusive")
     if sum(isinstance(item, dict) and item.get("transactionId") == payment_id for item in rows) != 1:
         return Verification("ambiguous")
+    if sum(isinstance(item, dict) and as_identifier(item.get("orderId")) == verified_order for item in rows) != 1:
+        return Verification("ambiguous")
     returned_note = row.get("note")
-    ownership = (
-        isinstance(returned_note, str) and returned_note.isascii()
-        and hmac.compare_digest(returned_note, note)
-        and created_ms <= paid_ms <= expires_ms
-    )
-    if isinstance(returned_note, str) and returned_note.strip() and not ownership:
-        return Verification("ownership_conflict", payment_id, amount, payer_uid, paid_ms)
-    status = "ownership_verified" if ownership else "ownership_pending"
-    return Verification(status, payment_id, amount, payer_uid, paid_ms, ownership, row.get("status") in final_states)
+    exact_note = matches_note(returned_note, note)
+    valid_window = created_ms <= paid_ms <= expires_ms
+    if expected_amount is not None and amount != expected_amount:
+        status = "amount_mismatch"
+    elif exact_note and paid_ms > expires_ms:
+        status = "late_payment"
+    elif isinstance(returned_note, str) and returned_note.strip() and not (exact_note and valid_window):
+        status = "ownership_conflict"
+    elif exact_note and valid_window:
+        status = "ownership_verified"
+    else:
+        status = "ownership_pending"
+    return Verification(status, payment_id, amount, payer_uid, paid_ms,
+                        status == "ownership_verified", row.get("status") in final_states,
+                        verified_order if order is None else None)
 
 
-def lookup(order, receiver, note, created_ms, expires_ms):
-    if not can_lookup() or not ORDER_ID.fullmatch(order):
+def lookup(order, receiver, note, created_ms, expires_ms, expected_amount=None):
+    if not can_lookup() or (order is not None and not ORDER_ID.fullmatch(order)):
+        return Verification("api_unavailable")
+    if order is None and (not note or expected_amount is None):
         return Verification("api_unavailable")
     origin = "https://api1.binance.com"
     try:
@@ -105,8 +128,11 @@ def lookup(order, receiver, note, created_ms, expires_ms):
         now_ms = clock.json().get("serverTime") if clock.status_code == 200 else None
         if type(now_ms) is not int or abs(now_ms - int(time() * 1000)) > 60_000:
             return Verification("api_unavailable")
+        start = now_ms - LOOKBACK_MS if order else max(now_ms - LOOKBACK_MS, created_ms)
+        if start >= now_ms:
+            return Verification("not_found")
         params = urlencode({
-            "startTime": now_ms - LOOKBACK_MS, "endTime": now_ms, "limit": 100,
+            "startTime": start, "endTime": now_ms, "limit": 100,
             "recvWindow": 5000, "timestamp": now_ms,
         })
         signature = hmac.new(
@@ -118,7 +144,7 @@ def lookup(order, receiver, note, created_ms, expires_ms):
             timeout=(3, 8), allow_redirects=False,
         )
         if response.status_code == 200:
-            return validate_history(response.json(), order, receiver, note, created_ms, expires_ms, now_ms)
+            return validate_history(response.json(), order, receiver, note, created_ms, expires_ms, now_ms, expected_amount)
     except (requests.RequestException, ValueError, AttributeError):
         pass
     return Verification("api_unavailable")

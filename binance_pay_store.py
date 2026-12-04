@@ -43,6 +43,7 @@ def init_schema(cur):
     """)
 
     cur.execute("ALTER TABLE binance_pay_intents ADD COLUMN IF NOT EXISTS reviewed_by BIGINT")
+    cur.execute("ALTER TABLE binance_pay_intents ADD COLUMN IF NOT EXISTS expected_amount NUMERIC(20, 8)")
     cur.execute("""
         CREATE TABLE IF NOT EXISTS binance_pay_prompts (
             user_id BIGINT NOT NULL,
@@ -69,20 +70,22 @@ def cursor():
         yield cur
 
 
-def open_intent(user_id, uid):
+def open_intent(user_id, uid, expected_amount=None):
     with cursor() as cur:
         cur.execute("SELECT pg_advisory_xact_lock(%s)", (-user_id,))
         cur.execute("""
             SELECT * FROM binance_pay_intents WHERE user_id = %s AND receiver_uid = %s
+            AND expected_amount IS NOT DISTINCT FROM %s
             AND order_id IS NULL AND expires_at > NOW() ORDER BY id DESC LIMIT 1
-        """, (user_id, uid))
+        """, (user_id, uid, expected_amount))
         intent = cur.fetchone()
         if intent:
             return intent
         cur.execute("""
-            INSERT INTO binance_pay_intents (user_id, receiver_uid, note)
-            VALUES (%s, %s, %s) RETURNING *
-        """, (user_id, uid, "SL-" + secrets.token_hex(16)))
+            INSERT INTO binance_pay_intents (user_id, receiver_uid, note, expected_amount, expires_at)
+            VALUES (%s, %s, %s, %s, NOW() + %s::interval) RETURNING *
+        """, (user_id, uid, "SL-" + secrets.token_hex(16), expected_amount,
+              "15 minutes" if expected_amount is not None else "1 hour"))
         return cur.fetchone()
 
 
@@ -105,40 +108,67 @@ def submit(intent_id, user_id, order_id):
         return ("submitted", row) if row else ("expired", None)
 
 
-def begin_check(intent_id):
+def begin_check(intent_id, user_id=None):
     token = secrets.token_hex(16)
     with cursor() as cur:
+        if user_id is not None:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (-user_id,))
+            cur.execute("""
+                SELECT 1 FROM binance_pay_intents
+                WHERE user_id = %s AND checked_at > NOW() - INTERVAL '60 seconds' LIMIT 1
+            """, (user_id,))
+            if cur.fetchone():
+                return None
         cur.execute("""
             UPDATE binance_pay_intents SET checked_at = NOW(), check_token = %s, status = 'checking'
-            WHERE id = %s AND order_id IS NOT NULL AND status <> 'credited'
+            WHERE id = %s AND (order_id IS NOT NULL OR expected_amount IS NOT NULL)
+            AND (%s::bigint IS NULL OR user_id = %s) AND status NOT IN ('credited', 'used')
             AND (checked_at IS NULL OR checked_at <= NOW() - INTERVAL '60 seconds')
             RETURNING *
-        """, (token, intent_id))
+        """, (token, intent_id, user_id, user_id))
         return cur.fetchone()
 
 
 def finish_check(intent, result, pending_notifications=()):
     with cursor() as cur:
         status = result.status
+        order_id = intent["order_id"] or result.order_id
+        if result.order_id:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (-intent["user_id"],))
+            cur.execute(
+                "SELECT 1 FROM binance_pay_intents WHERE user_id = %s AND order_id = %s AND id <> %s",
+                (intent["user_id"], result.order_id, intent["id"]),
+            )
+            if cur.fetchone():
+                order_id = intent["order_id"]
+                status = "ambiguous"
         if result.transaction_id:
             cur.execute("""
                 SELECT 1 FROM binance_pay_credits WHERE order_id = %s OR transaction_id = %s
-            """, (intent["order_id"], result.transaction_id))
+            """, (order_id, result.transaction_id))
             if cur.fetchone():
                 status = "used"
         # Keep verified evidence across transient outages. A later positive
         # result must still come from a fresh check before affecting the wallet.
         cur.execute("""
             UPDATE binance_pay_intents SET status = %s, payment_final = %s,
-                transaction_id = COALESCE(%s, transaction_id), amount = COALESCE(%s, amount),
+                order_id = COALESCE(order_id, %s), transaction_id = COALESCE(%s, transaction_id), amount = COALESCE(%s, amount),
                 payer_uid = COALESCE(%s, payer_uid), transaction_time = COALESCE(%s, transaction_time)
-            WHERE id = %s AND check_token = %s AND status <> 'credited' RETURNING *
-        """, (status, result.payment_final, result.transaction_id, result.amount, result.payer_uid, result.transaction_time,
-              intent["id"], intent["check_token"]))
+            WHERE id = %s AND check_token = %s AND order_id IS NOT DISTINCT FROM %s
+                AND status = 'checking' RETURNING *
+        """, (status, result.payment_final, order_id, result.transaction_id, result.amount, result.payer_uid,
+              result.transaction_time, intent["id"], intent["check_token"], intent["order_id"]))
         row = cur.fetchone()
         if row and status != "used":
             enqueue(cur, intent["id"], "pending", pending_notifications)
         return row
+
+
+def customer_intent(user_id, intent_id):
+    with cursor() as cur:
+        cur.execute("SELECT * FROM binance_pay_intents WHERE user_id = %s AND id = %s",
+                    (user_id, intent_id))
+        return cur.fetchone()
 
 
 def history(user_id=None, order_id=None, intent_id=None):
@@ -146,7 +176,8 @@ def history(user_id=None, order_id=None, intent_id=None):
         cur.execute("""
             SELECT i.*, EXISTS (SELECT 1 FROM binance_pay_credits c
               WHERE c.order_id = i.order_id OR c.transaction_id = i.transaction_id) AS already_credited
-            FROM binance_pay_intents i WHERE i.order_id IS NOT NULL
+            FROM binance_pay_intents i WHERE (i.order_id IS NOT NULL OR (i.expected_amount IS NOT NULL
+                AND i.checked_at IS NOT NULL))
               AND (%s::bigint IS NULL OR i.user_id = %s)
               AND (%s::text IS NULL OR i.order_id = %s)
               AND (%s::bigint IS NULL OR i.id = %s)
@@ -165,13 +196,16 @@ def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=N
                 AND (
                     (%s::bigint IS NULL AND status = 'ownership_verified' AND payment_final)
                     OR (%s::bigint IS NOT NULL AND note = %s
-                        AND checked_at >= NOW() - INTERVAL '15 minutes'
-                        AND transaction_time >= CEIL(EXTRACT(EPOCH FROM created_at) * 1000)
-                        AND transaction_time <= FLOOR(EXTRACT(EPOCH FROM expires_at) * 1000))
+                        AND checked_at >= NOW() - INTERVAL '15 minutes')
                 )
+                AND (expected_amount IS NULL AND %s::bigint IS NULL OR (
+                    transaction_time >= CEIL(EXTRACT(EPOCH FROM created_at) * 1000)
+                    AND transaction_time <= FLOOR(EXTRACT(EPOCH FROM expires_at) * 1000)
+                ))
+                AND (expected_amount IS NULL OR expected_amount = amount)
                 AND receiver_uid = %s AND order_id = %s AND transaction_id = %s AND amount = %s
             RETURNING id
-        """, (reviewer, intent["id"], intent["check_token"], reviewer, reviewer, observed_note,
+        """, (reviewer, intent["id"], intent["check_token"], reviewer, reviewer, observed_note, reviewer,
               intent["receiver_uid"], intent["order_id"], intent["transaction_id"], intent["amount"]))
         if cur.fetchone() is None:
             return False
@@ -237,3 +271,11 @@ def prompt_intent(user_id, message_id):
                     (user_id, message_id))
         row = cur.fetchone()
         return row["intent_id"] if row else None
+
+
+def close_intent(user_id, intent_id):
+    with cursor() as cur:
+        cur.execute("""
+            UPDATE binance_pay_intents SET expires_at = LEAST(expires_at, NOW())
+            WHERE user_id = %s AND id = %s AND expected_amount IS NOT NULL AND status NOT IN ('credited', 'used')
+        """, (user_id, intent_id))

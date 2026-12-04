@@ -17636,7 +17636,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             step = "binance_order"
             state = {"step": step, "intent_id": reply_intent}
 
-    if step in {"binance_order", "binance_admin_search", "binance_admin_approve"} and text != "Menu":
+    if step in {"binance_order", "binance_amount", "binance_admin_search", "binance_admin_approve"} and text != "Menu":
         try:
             await binance_pay_ui.text_step(sys.modules[__name__], update, context, state, text)
         except Exception as exc:

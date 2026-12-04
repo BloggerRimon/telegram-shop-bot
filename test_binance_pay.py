@@ -238,3 +238,134 @@ def test_new_payment_instructions_require_confirmed_production_connectivity(monk
     assert ui.payment_instructions_enabled()
     monkeypatch.setattr(pay, "can_lookup", lambda: False)
     assert not ui.payment_instructions_enabled()
+
+
+@pytest.mark.parametrize("change,status", [
+    ({}, "ownership_verified"),
+    ({"status": None}, "payment_inconclusive"),
+    ({"status": "PENDING"}, "payment_inconclusive"),
+    ({"amount": "1.24"}, "amount_mismatch"),
+    ({"amount": "-1.25"}, "payment_inconclusive"),
+    ({"currency": "USDC"}, "payment_inconclusive"),
+    ({"receiverInfo": {"binanceId": "234567890"}}, "payment_inconclusive"),
+    ({"note": NOTE + " "}, "not_found"),
+    ({"note": ""}, "not_found"),
+    ({"transactionTime": 3001}, "late_payment"),
+    ({"transactionTime": 999}, "ownership_conflict"),
+])
+def test_verify_by_exact_note_requires_intent_evidence(change, status):
+    payload = history()
+    payload["data"][0].update(change)
+    result = pay.validate_history(payload, None, RECEIVER, NOTE, 1000, 3000, 4000, Decimal("1.25"))
+    assert result.status == status
+    assert result.ownership_verified == (status == "ownership_verified")
+    if status == "ownership_verified":
+        assert result.order_id == ORDER and result.transaction_id == TX and result.payment_final
+
+
+def test_note_lookup_with_missing_status_duplicate_or_capped_history():
+    payload = history()
+    del payload["data"][0]["status"]
+    selected = lambda: pay.validate_history(payload, None, RECEIVER, NOTE, 1000, 3000, 4000, Decimal("1.25"))
+    assert selected().ownership_verified and not selected().payment_final
+    payload["data"].append(dict(payload["data"][0], orderId=OTHER_ORDER))
+    assert selected().status == "ambiguous"
+    payload["data"] = [payload["data"][0]] + [{"orderId": OTHER_ORDER}] * 99
+    assert selected().status == "history_incomplete"
+
+
+def test_amount_intent_note_binding_expiry_and_cancel(pg):
+    from datetime import timedelta
+
+    amount = Decimal("1.25")
+    intent = store.open_intent(123, RECEIVER, amount)
+    assert intent["expires_at"] - intent["created_at"] == timedelta(minutes=15)
+    assert len(intent["note"]) == 35
+    assert store.open_intent(123, RECEIVER, amount)["id"] == intent["id"]
+    other = store.open_intent(124, RECEIVER, amount)
+    assert other["note"] != intent["note"]
+    assert store.begin_check(intent["id"], user_id=124) is None
+
+    check = store.begin_check(intent["id"], user_id=123)
+    assert store.begin_check(intent["id"], user_id=123) is None
+    found = pay.Verification("ownership_verified", TX, amount, "123456788",
+                             int(intent["created_at"].timestamp() * 1000) + 7000, True, True, ORDER)
+    store.close_intent(123, intent["id"])
+    row = store.finish_check(check, found)
+    assert row["order_id"] == ORDER
+    assert row["expires_at"] < intent["expires_at"]
+    assert not store.commit_credit(row, 1, {})
+    assert store.history(user_id=123)[0]["order_id"] == ORDER
+
+
+def test_valid_note_claim_reuses_atomic_duplicate_protection(pg):
+    amount = Decimal("1.25")
+    initial = store.open_intent(123, RECEIVER, amount)
+    claim_id = initial["id"]
+    now_ms = int(initial["created_at"].timestamp() * 1000) + 1
+    note_check = store.begin_check(claim_id, user_id=123)
+    row = store.finish_check(note_check, pay.Verification(
+        "ownership_verified", TX, amount, "123456788", now_ms, True, True, ORDER,
+    ))
+    assert row["order_id"] == ORDER
+    assert store.commit_credit(row, 1, {"test_balance": "1.25"})
+    other = store.open_intent(124, RECEIVER, amount)
+    assert store.submit(other["id"], 124, ORDER)[0] == "used"
+    assert store.begin_check(claim_id, user_id=123) is None
+
+
+def test_new_auto_credit_needs_proven_note_completion_and_approved_intake(monkeypatch):
+    monkeypatch.setenv("BINANCE_PAY_AUTO_CREDIT", "1")
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_UID", RECEIVER)
+    monkeypatch.delenv("BINANCE_PAY_NOTE_VERIFIED", raising=False)
+    monkeypatch.delenv("BINANCE_PAY_COMPLETION_VERIFIED", raising=False)
+    intent = {"receiver_uid": RECEIVER, "status": "ownership_verified",
+              "payment_final": True, "expected_amount": Decimal("1.25")}
+    assert ui.credit_if_active(SimpleNamespace(), intent) is None
+
+
+def test_amount_payment_screen_uses_native_copy_and_verify_without_a_qr(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_UID", RECEIVER)
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_NAME", "SupremeLeaderShop")
+    monkeypatch.setenv("BINANCE_PAY_ACCEPT_DEPOSITS", "1")
+    monkeypatch.setattr(ui, "payment_instructions_enabled", lambda: True)
+    intent = {"receiver_uid": RECEIVER, "id": 42, "note": NOTE, "expected_amount": Decimal("5")}
+    monkeypatch.setattr(store, "open_intent", Mock(return_value=intent))
+    monkeypatch.setattr(store, "remember_prompt", Mock())
+    who = SimpleNamespace(id=123)
+    message = SimpleNamespace(chat_id=123, reply_text=AsyncMock(return_value=SimpleNamespace(message_id=1)))
+    shop = SimpleNamespace(USE_DATABASE=True, ensure_channel_access=AsyncMock(return_value=True), user_state={})
+    update = SimpleNamespace(callback_query=SimpleNamespace(from_user=who, message=message))
+    asyncio.run(ui.callback(shop, update, SimpleNamespace(), "bpay:open"))
+    assert "Choose an amount" in message.reply_text.await_args.args[0]
+    asyncio.run(ui.callback(shop, update, SimpleNamespace(), "bpay:amount:5"))
+    store.open_intent.assert_called_once_with(123, RECEIVER, Decimal("5"))
+    text = message.reply_text.await_args.args[0]
+    assert "5.00 USDT" in text and "15 minutes" in text and "SupremeLeaderShop" in text
+    keys = message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
+    assert keys[0][0].to_dict()["copy_text"] == {"text": RECEIVER}
+    assert keys[0][1].to_dict()["copy_text"] == {"text": NOTE}
+    assert [key.callback_data for key in keys[1]] == ["bpay:verify:42", "bpay:cancel:42"]
+
+
+def test_note_lookup_stops_before_signed_request_on_http_451(monkeypatch):
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_UID", RECEIVER)
+    monkeypatch.setenv("BINANCE_PAY_API_KEY", "mock-key")
+    monkeypatch.setenv("BINANCE_PAY_API_SECRET", "mock-secret")
+    call = Mock(return_value=Mock(status_code=451))
+    monkeypatch.setattr(pay.requests, "get", call)
+    result = pay.lookup(None, RECEIVER, NOTE, 1000, 3000, Decimal("1.25"))
+    assert result.status == "api_unavailable"
+    assert call.call_count == 1
+    assert call.call_args.args[0].endswith("/api/v3/time")
+    assert "headers" not in call.call_args.kwargs
+
+
+def test_customer_lookup_throttle_applies_across_intents(pg):
+    first = store.open_intent(123, RECEIVER, Decimal("5"))
+    second = store.open_intent(123, RECEIVER, Decimal("10"))
+    assert store.begin_check(first["id"], user_id=123)
+    assert store.begin_check(second["id"], user_id=123) is None
