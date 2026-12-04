@@ -89,23 +89,19 @@ def deposit_amount(text):
 
 def render_deposit(intent, name, accepting_payments):
     header = ("💛 <b>USDT Deposit via Binance Pay</b>\n\n"
-              f"👤 <b>Binance Name:</b> {escape(name)}\n\n"
-              f"🆔 <b>Binance UID:</b>\n<code>{intent['receiver_uid']}</code>\n\n")
+              f"<b>Binance Name:</b> {escape(name)}\n"
+              f"<b>Binance UID:</b> <code>{intent['receiver_uid']}</code>\n\n")
     if not accepting_payments:
-        return header + "New payments are paused. Already paid? Reply with your 18-digit Order ID for admin review."
+        return (header + "<b>New payments are paused.</b>\n"
+                "Already paid? Reply with your 18-digit Order ID for review.")
     amount = intent.get("expected_amount")
     if amount is not None:
-        return (header + f"💰 <b>Amount:</b> {amount:.2f} USDT\n"
-                f"📌 <b>Payment Note:</b> <code>{intent['note']}</code>\n\n"
-                "Send the exact USDT amount to this UID and paste the Note in Binance Pay. "
-                "Then tap <b>Verify Payment</b>.\n\n"
-                "Expires 15 minutes after creation. If you already paid, verify or submit the Order ID. "
-                "Do not send again.")
-    return (header + "Please send USDT to our Binance UID.\n"
-            f"Add this payment reference in Binance: <code>{intent['note']}</code>\n\n"
-            "📌 <b>Note:</b> After payment, reply with your Binance Pay Order ID / TxID to verify.\n"
-            "<i>It is an 18-digit number shown in Binance Pay History.</i>\n\n"
-            "⚠️ <b>Important:</b> Send only USDT. Each Order ID can be used only once.")
+        return (header + f"<b>Amount:</b> {amount:.2f} USDT\n"
+                f"<b>Note:</b> <code>{intent['note']}</code>\n"
+                "<b>Expiry:</b> 15 minutes from creation\n\n"
+                "Send the exact amount with the note, then tap <b>Verify Payment</b>.")
+    return (header + f"<b>Note:</b> <code>{intent['note']}</code>\n\n"
+            "Send USDT with this note. Then reply with your 18-digit Order ID.")
 
 
 def admin_buttons(user_id, claim_id):
@@ -329,7 +325,9 @@ async def callback(shop, update, context, data):
     if data == "bpay:history" and shop.USE_DATABASE:
         rows = await asyncio.to_thread(store.history, user_id=user_id)
         await message.reply_text(
-            "Binance Pay history\n\n" + ("\n".join(map(describe, rows)) or "No submitted payments."),
+            "<b>📜 Binance Pay History</b>\n\n"
+            + ("\n".join(escape(describe(row)) for row in rows) or "No submitted payments."),
+            parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ Back", callback_data="user_dashboard_topup")],
             ]),
@@ -379,7 +377,7 @@ async def callback(shop, update, context, data):
     shop.user_state[user_id] = {"step": "binance_order", "intent_id": intent["id"]}
     prompt = await message.reply_text(
         render_deposit(intent, receiver_name(), False), parse_mode="HTML",
-        reply_markup=deposit_keyboard(),
+        reply_markup=deposit_keyboard(intent),
     )
     await asyncio.to_thread(store.remember_prompt, user_id, prompt.message_id, intent["id"])
 

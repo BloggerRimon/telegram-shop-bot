@@ -8875,15 +8875,17 @@ def dashboard_emoji_input_keyboard() -> InlineKeyboardMarkup:
 
 
 def deposit_menu_keyboard(styled: bool = True, user_id: int = None) -> InlineKeyboardMarkup:
-    rows = [[make_styled_inline_button(
+    crypto = [make_styled_inline_button(
         "💳 Crypto Address", callback_data="dep_method_crypto", style="primary" if styled else None,
-    )]]
+    )]
+    rows = [crypto]
     if USE_DATABASE and binance_pay.receiver_uid():
-        rows.extend([
+        rows = [
             [make_styled_inline_button("💛 Binance Pay · USDT", callback_data="bpay:open",
                                        style="success" if styled else None)],
+            crypto,
             [InlineKeyboardButton("📜 Binance Pay History", callback_data="bpay:history")],
-        ])
+        ]
     rows.append([make_styled_inline_button(
         f"🏠 {t(user_id, 'back_to_menu')}", callback_data="user_back_to_dashboard",
         style="danger" if styled else None,
