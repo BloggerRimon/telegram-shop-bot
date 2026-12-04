@@ -148,3 +148,30 @@ def test_rollback_and_canonical_id_alias_protection(pg, monkeypatch):
     assert store.commit_credit(first, 1, {"wallet": "test"})
     assert not store.commit_credit(other, 2, {"wallet": "duplicate"})
     assert store.history(intent_id=other["id"])[0]["already_credited"]
+
+
+def test_top_up_button_visible_with_verified_uid_but_deposit_intake_off(monkeypatch):
+    import bot
+    monkeypatch.setattr(bot, "USE_DATABASE", True)
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_UID", RECEIVER)
+    monkeypatch.delenv("BINANCE_PAY_API_KEY", raising=False)
+    monkeypatch.delenv("BINANCE_PAY_API_SECRET", raising=False)
+    keyboard = bot.deposit_amount_keyboard(user_id=123)
+    assert keyboard.inline_keyboard[0][0].callback_data == "bpay:open"
+    assert not ui.customer_enabled(bot, 123)
+
+
+def test_unavailable_deposit_does_not_show_income_route(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_UID", RECEIVER)
+    monkeypatch.delenv("BINANCE_PAY_API_KEY", raising=False)
+    message = SimpleNamespace(chat_id=123, reply_text=AsyncMock())
+    callback = SimpleNamespace(message=message, from_user=SimpleNamespace(id=123))
+    asyncio.run(ui.callback(SimpleNamespace(USE_DATABASE=True),
+                            SimpleNamespace(callback_query=callback), SimpleNamespace(), "bpay:open"))
+    message.reply_text.assert_awaited_once()
+    args, kwargs = message.reply_text.await_args
+    assert args == (ui.UNAVAILABLE,)
+    assert RECEIVER not in str(kwargs["reply_markup"].to_dict())

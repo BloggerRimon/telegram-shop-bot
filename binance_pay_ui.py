@@ -191,7 +191,7 @@ async def callback(shop, update, context, data):
         await message.reply_text("Binance Pay history\n\n" + ("\n".join(map(describe, rows)) or "No submitted payments."))
         return
     if not customer_enabled(shop, user_id):
-        await message.reply_text(UNAVAILABLE)
+        await message.reply_text(UNAVAILABLE, reply_markup=deposit_keyboard(None, submitting=True))
         return
     if not await shop.ensure_channel_access(update, context):
         return

@@ -8892,7 +8892,7 @@ def deposit_amount_keyboard(back_callback: str = "user_back_to_dashboard", style
             style=("danger" if back_callback in {"user_dashboard", "user_back_to_dashboard"} else "primary") if styled else None,
         )],
     ]
-    if binance_pay_ui.customer_enabled(sys.modules[__name__], user_id):
+    if USE_DATABASE and binance_pay.receiver_uid():
         rows.insert(0, [InlineKeyboardButton("💛 Binance Pay · USDT", callback_data="bpay:open")])
     return InlineKeyboardMarkup(rows)
 
