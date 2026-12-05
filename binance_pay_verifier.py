@@ -79,7 +79,8 @@ def remote_lookup(order, receiver, note, created_ms, expires_ms, expected_amount
         }, timeout=(5, 82), allow_redirects=False, stream=True) as response:
             if response.status_code != 200:
                 return unavailable()
-            raw = response.raw.read(MAX_BODY + 1)
+            # The verifier signs the JSON body before HTTP content encoding.
+            raw = response.raw.read(MAX_BODY + 1, decode_content=True)
             supplied = response.headers.get("X-Pay-Signature", "")
             if (len(raw) > MAX_BODY or not re.fullmatch(r"[0-9a-f]{64}", supplied)
                     or not hmac.compare_digest(supplied, signature(key, "response", nonce, raw))):
