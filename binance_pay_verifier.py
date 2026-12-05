@@ -17,6 +17,7 @@ import binance_pay as pay
 
 
 PATH = "/verify"
+FLY_VERIFIER_URL = "https://supremeleader-personal-pay-verifier.fly.dev/verify"
 MAX_BODY = 4096
 MAX_AGE = 120
 NOTE = re.compile(r"(?:[A-Z0-9]{8}|SL-[a-f0-9]{32})")
@@ -40,7 +41,8 @@ def remote_config():
     except ValueError:
         return None
     key = verifier_key()
-    if (key and target.scheme == "https" and re.fullmatch(r"[a-z0-9-]+\.onrender\.com", target.netloc)
+    allowed = url == FLY_VERIFIER_URL or re.fullmatch(r"[a-z0-9-]+\.onrender\.com", target.netloc)
+    if (key and allowed and target.scheme == "https"
             and target.path == PATH and not target.query and not target.fragment):
         return url, key
     return None
