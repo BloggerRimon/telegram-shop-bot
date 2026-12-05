@@ -123,6 +123,7 @@ def verify_request(key, raw, supplied, seen, now):
             return None
         result = asdict(pay.lookup_direct(
             order, receiver, note, start, end, amount, origin="https://api.binance.com",
+            allow_pilot_grace=True,
         ))
         if result["amount"] is not None:
             result["amount"] = format(result["amount"], "f")

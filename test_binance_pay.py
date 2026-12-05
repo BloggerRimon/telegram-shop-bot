@@ -546,3 +546,58 @@ def test_one_pinned_pilot_credit_preserves_unconfirmed_finality(pg, monkeypatch)
     saved = store.customer_intent(121, target["id"])
     assert saved["status"] == "credited"
     assert not saved["payment_final"]
+
+@pytest.mark.parametrize("offset,allow,matched,expected", [
+    (2918, True, True, "ownership_verified"),
+    (5000, True, True, "ownership_verified"),
+    (5001, True, True, "late_payment"),
+    (2918, False, True, "late_payment"),
+    (2918, True, False, "late_payment"),
+])
+def test_pilot_5_grace_is_exact(offset, allow, matched, expected):
+    order, tx, receiver, note = pay.PILOT_5_RECEIPT
+    end = pay.PILOT_5_EXPIRY_MS
+    data = history()
+    row = data["data"][0]
+    del row["status"]
+    row.update(orderId=order, transactionId=tx if matched else TX, currency="USDT",
+               amount="1.00", note=note, receiverInfo={"binanceId": receiver},
+               transactionTime=end + offset)
+    result = pay.validate_history(data, order, receiver, note, end - 900000, end, end + 10000,
+                                  Decimal("1"), allow_pilot_grace=allow)
+    assert result.status == expected
+    assert result.payment_final is False
+
+
+def test_pilot_5_grace_database_credit_is_atomic(pg, monkeypatch):
+    from datetime import datetime, timezone
+
+    order, tx, receiver, note = pay.PILOT_5_RECEIPT
+    end = pay.PILOT_5_EXPIRY_MS
+    monkeypatch.setenv("BINANCE_PAY_VERIFIER_URL", verifier.FLY_VERIFIER_URL)
+    monkeypatch.setenv("BINANCE_PAY_VERIFIER_SECRET", "ab" * 32)
+    monkeypatch.setenv("BINANCE_PAY_PILOT_TELEGRAM_ID", "7432130952")
+    monkeypatch.setenv("BINANCE_PAY_PILOT_INTENT_ID", "5")
+    with store.cursor() as cur:
+        cur.execute("""
+            INSERT INTO binance_pay_intents
+            (id,user_id,receiver_uid,note,expected_amount,amount,order_id,transaction_id,
+             transaction_time,created_at,expires_at,status,check_token)
+            OVERRIDING SYSTEM VALUE VALUES (5,7432130952,%s,%s,1,1,%s,%s,%s,%s,%s,'ownership_verified','check')
+            RETURNING *
+        """, (receiver, note, order, tx, end + 5001,
+              datetime.fromtimestamp((end - 900000) / 1000, timezone.utc),
+              datetime.fromtimestamp(end / 1000, timezone.utc)))
+        intent = cur.fetchone()
+    assert not store.commit_credit(intent, 1, {})
+    with store.cursor() as cur:
+        cur.execute("UPDATE binance_pay_intents SET transaction_time=%s WHERE id=5", (end + 2918,))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda ledger: store.commit_credit(intent, ledger, {}), (1, 2)))
+    assert sorted(outcomes) == [False, True]
+    with store.cursor() as cur:
+        cur.execute("SELECT count(*) AS count FROM binance_pay_credits")
+        assert cur.fetchone()["count"] == 1
+    saved = store.customer_intent(7432130952, 5)
+    assert not saved["payment_final"]
+    assert saved["expires_at"] == intent["expires_at"]

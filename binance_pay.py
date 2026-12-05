@@ -17,6 +17,11 @@ TRANSACTION_ID = re.compile(r"[A-Za-z0-9_-]{8,128}")
 AMOUNT = re.compile(r"-?[0-9]{1,12}(?:\.[0-9]{1,8})?")
 LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000
 
+# One-time exception for the already bound pilot #5 receipt.
+PILOT_5_RECEIPT = ("469508932748967936", "P_A2636FJH8HH71114", "381136562", "ITBTHFC8")
+PILOT_5_EXPIRY_MS = 1796468931469
+PILOT_5_GRACE_MS = 5000
+
 
 @dataclass(frozen=True)
 class Verification:
@@ -63,7 +68,7 @@ def matches_note(value, note):
             and bool(note) and note.isascii() and hmac.compare_digest(value, note))
 
 
-def validate_history(payload, order, receiver, note, created_ms, expires_ms, now_ms, expected_amount=None):
+def validate_history(payload, order, receiver, note, created_ms, expires_ms, now_ms, expected_amount=None, *, allow_pilot_grace=False):
     if not isinstance(payload, dict) or payload.get("success") is not True or payload.get("code") != "000000":
         return Verification("api_unavailable")
     rows = payload.get("data")
@@ -108,6 +113,10 @@ def validate_history(payload, order, receiver, note, created_ms, expires_ms, now
         return Verification("ambiguous")
     returned_note = row.get("note")
     exact_note = matches_note(returned_note, note)
+    if (allow_pilot_grace and expires_ms == PILOT_5_EXPIRY_MS and expected_amount == amount == Decimal("1")
+            and order == verified_order
+            and (verified_order, payment_id, receiver, note) == PILOT_5_RECEIPT):
+        expires_ms += PILOT_5_GRACE_MS
     valid_window = created_ms <= paid_ms <= expires_ms
     if expected_amount is not None and amount != expected_amount:
         status = "amount_mismatch"
@@ -131,7 +140,8 @@ def lookup(order, receiver, note, created_ms, expires_ms, expected_amount=None):
     return lookup_direct(order, receiver, note, created_ms, expires_ms, expected_amount)
 
 
-def lookup_direct(order, receiver, note, created_ms, expires_ms, expected_amount=None, *, origin="https://api1.binance.com"):
+def lookup_direct(order, receiver, note, created_ms, expires_ms, expected_amount=None, *, origin="https://api1.binance.com",
+                  allow_pilot_grace=False):
     if not can_lookup_direct() or (order is not None and not ORDER_ID.fullmatch(order)):
         return Verification("api_unavailable")
     if order is None and (not note or expected_amount is None):
@@ -157,7 +167,8 @@ def lookup_direct(order, receiver, note, created_ms, expires_ms, expected_amount
             timeout=(3, 8), allow_redirects=False,
         )
         if response.status_code == 200:
-            return validate_history(response.json(), order, receiver, note, created_ms, expires_ms, now_ms, expected_amount)
+            return validate_history(response.json(), order, receiver, note, created_ms, expires_ms, now_ms,
+                                    expected_amount, allow_pilot_grace=allow_pilot_grace)
     except (requests.RequestException, ValueError, AttributeError):
         pass
     return Verification("api_unavailable")

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+import binance_pay as pay
 import database
 
 
@@ -241,6 +242,11 @@ def pilot_credit_eligible(intent):
 def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=None, build_notifications=None):
     """Claim both IDs in the same transaction as the authoritative wallet state."""
     pilot_user = intent.get("user_id") if reviewer is None and pilot_credit_eligible(intent) else None
+    grace = pay.PILOT_5_GRACE_MS if (
+        pilot_user == 7432130952 and intent["id"] == 5
+        and (intent["order_id"], intent["transaction_id"], intent["receiver_uid"], intent["note"]) == pay.PILOT_5_RECEIPT
+        and intent["amount"] == 1
+    ) else 0
     with database.get_conn() as conn, conn.cursor() as cur:
         cur.execute("""
             UPDATE binance_pay_intents SET status = 'credited', reviewed_by = %s
@@ -257,11 +263,15 @@ def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=N
                 AND (expected_amount IS NULL AND %s::bigint IS NULL OR (
                     transaction_time >= CEIL(EXTRACT(EPOCH FROM created_at) * 1000)
                     AND transaction_time <= FLOOR(EXTRACT(EPOCH FROM expires_at) * 1000)
+                        + CASE WHEN id = 5 AND user_id = %s AND expected_amount = 1 AND note = %s
+                            AND FLOOR(EXTRACT(EPOCH FROM expires_at) * 1000) = %s
+                            THEN %s ELSE 0 END
                 ))
                 AND (expected_amount IS NULL OR expected_amount = amount)
                 AND receiver_uid = %s AND order_id = %s AND transaction_id = %s AND amount = %s
             RETURNING id
         """, (reviewer, intent["id"], intent["check_token"], reviewer, pilot_user, intent.get("note"), reviewer, observed_note, reviewer,
+              pilot_user, intent.get("note"), pay.PILOT_5_EXPIRY_MS, grace,
               intent["receiver_uid"], intent["order_id"], intent["transaction_id"], intent["amount"]))
         if cur.fetchone() is None:
             return False
