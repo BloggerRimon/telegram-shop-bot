@@ -53,7 +53,7 @@ def payment_instructions_enabled():
 
 
 def automatic_credit_enabled():
-    return bool(
+    return store.signed_history_credit_enabled() or bool(
         os.getenv("BINANCE_PAY_AUTO_CREDIT") == "1"
         and os.getenv("BINANCE_PAY_NOTE_VERIFIED") == "1"
         and os.getenv("BINANCE_PAY_COMPLETION_VERIFIED") == "1"
@@ -206,8 +206,9 @@ def credit_if_active(shop, intent, *, reviewer=None, observed_note=None):
     if intent["receiver_uid"] != pay.receiver_uid() or intent["status"] not in {"ownership_verified", "ownership_pending"}:
         return None
     if reviewer is None and (
-        intent["status"] != "ownership_verified" or not (pilot or intent["payment_final"])
+        intent["status"] != "ownership_verified" or not (pilot or intent["payment_final"] or store.signed_history_credit_enabled())
         or intent.get("expected_amount") is None
+        or intent["expected_amount"] != intent.get("amount")
     ):
         return None
     if reviewer is not None and (not shop.is_admin(reviewer) or reviewer == intent["user_id"]
@@ -297,8 +298,12 @@ async def check_claim(shop, claim, customer_id=None):
           and store.pilot_target() != (intent["user_id"], intent["id"])):
         result = pay.Verification("api_unavailable")
     else:
+        order = intent["order_id"]
+        if store.signed_history_credit_enabled() and intent.get("expected_amount") is not None:
+            # Match all rows for the note so a supplied order cannot hide ambiguity.
+            order = None
         result = await asyncio.to_thread(
-            pay.lookup, intent["order_id"], intent["receiver_uid"], intent["note"],
+            pay.lookup, order, intent["receiver_uid"], intent["note"],
             int(intent["created_at"].timestamp()) * 1000 + (intent["created_at"].microsecond + 999) // 1000,
             int(intent["expires_at"].timestamp()) * 1000 + intent["expires_at"].microsecond // 1000,
             intent.get("expected_amount"),
@@ -364,6 +369,12 @@ async def callback(shop, update, context, data):
                 rows = await asyncio.to_thread(store.history, intent_id=claim_id)
             await review_panel(message, rows)
         return
+    if data in {"bpay:open", "dep_method_binance"} and payment_instructions_enabled() and customer_enabled(shop, user_id):
+        if await shop.ensure_channel_access(update, context):
+            shop.user_state[user_id] = {"step": "binance_menu"}
+            await message.reply_text("💛 USDT Deposit via Binance Pay\n\nChoose an amount.",
+                                     reply_markup=choose_amount_keyboard())
+        return
     if data == "bpay:history" and shop.USE_DATABASE:
         rows = await asyncio.to_thread(store.history, user_id=user_id)
         await message.reply_text(
@@ -398,11 +409,6 @@ async def callback(shop, update, context, data):
         )
         return
     if payment_instructions_enabled():
-        if data in {"bpay:open", "dep_method_binance"}:
-            shop.user_state[user_id] = {"step": "binance_menu"}
-            await message.reply_text("💛 USDT Deposit via Binance Pay\n\nChoose an amount.",
-                                     reply_markup=choose_amount_keyboard())
-            return
         if data == "bpay:custom":
             shop.user_state[user_id] = {"step": "binance_amount"}
             await message.reply_text("Enter the USDT amount, using up to two decimal places.",

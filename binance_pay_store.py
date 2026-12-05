@@ -163,6 +163,8 @@ def finish_check(intent, result, pending_notifications=()):
     with cursor() as cur:
         status = result.status
         order_id = intent["order_id"] or result.order_id
+        if result.order_id and intent["order_id"] not in (None, result.order_id):
+            status = "ownership_conflict"
         if result.order_id:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (-intent["user_id"],))
             cur.execute(
@@ -216,6 +218,16 @@ def history(user_id=None, order_id=None, intent_id=None):
         return cur.fetchall()
 
 
+def signed_history_credit_enabled():
+    from binance_pay_verifier import FLY_VERIFIER_URL, remote_config
+
+    config = remote_config()
+    return bool(config and config[0] == FLY_VERIFIER_URL and pay.receiver_uid() and all(
+        os.getenv("BINANCE_PAY_" + flag) == "1"
+        for flag in ("ACCEPT_DEPOSITS", "NEW_PAYMENTS", "AUTO_CREDIT", "NOTE_VERIFIED", "HISTORY_AUTO_CREDIT")
+    ))
+
+
 def pilot_target():
     from binance_pay_verifier import FLY_VERIFIER_URL, remote_config
 
@@ -242,6 +254,7 @@ def pilot_credit_eligible(intent):
 def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=None, build_notifications=None):
     """Claim both IDs in the same transaction as the authoritative wallet state."""
     pilot_user = intent.get("user_id") if reviewer is None and pilot_credit_eligible(intent) else None
+    history_credit = reviewer is None and signed_history_credit_enabled()
     grace = pay.PILOT_5_GRACE_MS if (
         pilot_user == 7432130952 and intent["id"] == 5
         and (intent["order_id"], intent["transaction_id"], intent["receiver_uid"], intent["note"]) == pay.PILOT_5_RECEIPT
@@ -254,7 +267,10 @@ def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=N
                 AND status IN ('ownership_verified', 'ownership_pending')
                 AND (
                     (%s::bigint IS NULL AND status = 'ownership_verified' AND (
-                        payment_final OR (user_id = %s::bigint AND note = %s
+                        payment_final
+                        OR (%s AND expected_amount = amount AND amount > 0
+                            AND note = %s AND note ~ '^[A-Z0-9]{8}$')
+                        OR (user_id = %s::bigint AND note = %s
                             AND expected_amount = amount AND amount > 0 AND amount <= 1)
                     ))
                     OR (%s::bigint IS NOT NULL AND note = %s
@@ -270,7 +286,8 @@ def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=N
                 AND (expected_amount IS NULL OR expected_amount = amount)
                 AND receiver_uid = %s AND order_id = %s AND transaction_id = %s AND amount = %s
             RETURNING id
-        """, (reviewer, intent["id"], intent["check_token"], reviewer, pilot_user, intent.get("note"), reviewer, observed_note, reviewer,
+        """, (reviewer, intent["id"], intent["check_token"], reviewer, history_credit, intent.get("note"), pilot_user, intent.get("note"),
+              reviewer, observed_note, reviewer,
               pilot_user, intent.get("note"), pay.PILOT_5_EXPIRY_MS, grace,
               intent["receiver_uid"], intent["order_id"], intent["transaction_id"], intent["amount"]))
         if cur.fetchone() is None:

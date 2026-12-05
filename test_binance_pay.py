@@ -601,3 +601,49 @@ def test_pilot_5_grace_database_credit_is_atomic(pg, monkeypatch):
     saved = store.customer_intent(7432130952, 5)
     assert not saved["payment_final"]
     assert saved["expires_at"] == intent["expires_at"]
+
+def test_public_signed_history_credit_routes_and_credits_exactly_once(pg, monkeypatch):
+    from threading import RLock
+    from unittest.mock import AsyncMock
+
+    for flag in ("ACCEPT_DEPOSITS", "NEW_PAYMENTS", "AUTO_CREDIT", "NOTE_VERIFIED", "HISTORY_AUTO_CREDIT"):
+        monkeypatch.setenv("BINANCE_PAY_" + flag, "1")
+    monkeypatch.setenv("BINANCE_PAY_VERIFIER_URL", verifier.FLY_VERIFIER_URL)
+    monkeypatch.setenv("BINANCE_PAY_VERIFIER_SECRET", "ab" * 32)
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_UID", RECEIVER)
+    monkeypatch.setenv("BINANCE_PAY_RECEIVER_NAME", "SupremeLeaderShop")
+    monkeypatch.delenv("BINANCE_PAY_COMPLETION_VERIFIED", raising=False)
+    user = 123
+    wallet = {user: 4.00}
+    shop = SimpleNamespace(
+        USE_DATABASE=True, ensure_channel_access=AsyncMock(return_value=True), user_state={},
+        ADMIN_IDS={42}, user_profiles={}, topup_credit_lock=RLock(),
+        wallet_balance_usd=lambda uid: Decimal(str(wallet[uid])), user_wallet=wallet,
+        _json_safe=lambda state: state, build_state_snapshot=lambda: {"wallet": wallet},
+        add_transaction_record=Mock(return_value={"id": 61235}), discard_wallet_records=Mock(),
+    )
+    message = SimpleNamespace(chat_id=user, reply_text=AsyncMock())
+    update = SimpleNamespace(callback_query=SimpleNamespace(from_user=SimpleNamespace(id=user), message=message))
+    asyncio.run(ui.callback(shop, update, None, "bpay:open"))
+    assert "Choose an amount" in message.reply_text.call_args.args[0]
+    asyncio.run(ui.callback(shop, update, None, "bpay:amount:5"))
+    intent = store.retryable_checks()[0]
+    body = message.reply_text.call_args.args[0]
+    assert RECEIVER in body and intent["note"] in body and "5.00 USDT" in body
+
+    def lookup(order, receiver, note, start, end, amount):
+        assert order is None
+        assert receiver == RECEIVER and note == intent["note"] and amount == 5
+        return pay.Verification("ownership_verified", TX, amount, "123456788", start + 30, True, False, ORDER)
+
+    monkeypatch.setattr(pay, "lookup", lookup)
+    context = SimpleNamespace(job=SimpleNamespace(data=shop))
+    asyncio.run(ui.retry_job(context))
+    asyncio.run(ui.retry_job(context))
+    assert wallet[user] == 9.0
+    assert shop.add_transaction_record.call_count == 1
+    saved = store.customer_intent(user, intent["id"])
+    assert saved["status"] == "credited" and not saved["payment_final"]
+    with store.cursor() as cur:
+        cur.execute("SELECT count(*) AS n FROM binance_pay_credits")
+        assert cur.fetchone()["n"] == 1
