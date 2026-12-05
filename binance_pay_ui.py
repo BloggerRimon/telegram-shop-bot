@@ -200,12 +200,13 @@ async def review_panel(message, rows):
 
 
 def credit_if_active(shop, intent, *, reviewer=None, observed_note=None):
-    if reviewer is None and not automatic_credit_enabled():
+    pilot = reviewer is None and store.pilot_credit_eligible(intent)
+    if reviewer is None and not (pilot or automatic_credit_enabled()):
         return None
     if intent["receiver_uid"] != pay.receiver_uid() or intent["status"] not in {"ownership_verified", "ownership_pending"}:
         return None
     if reviewer is None and (
-        intent["status"] != "ownership_verified" or not intent["payment_final"]
+        intent["status"] != "ownership_verified" or not (pilot or intent["payment_final"])
         or intent.get("expected_amount") is None
     ):
         return None
@@ -273,6 +274,12 @@ async def notification_job(context):
 
 
 async def retry_job(context):
+    pilot = store.pilot_target()
+    if pilot and not payment_instructions_enabled():
+        claim = await asyncio.to_thread(store.customer_intent, *pilot)
+        if claim and claim["status"] not in {"credited", "used", "cancelled"}:
+            await check_claim(context.job.data, claim, pilot[0])
+        return
     if not os.getenv("BINANCE_PAY_VERIFIER_URL") or not payment_instructions_enabled():
         return
     shop = context.job.data
@@ -286,7 +293,8 @@ async def check_claim(shop, claim, customer_id=None):
         return None
     if intent["receiver_uid"] != pay.receiver_uid():
         result = pay.Verification("payment_inconclusive")
-    elif intent["order_id"] is None and not payment_instructions_enabled():
+    elif (intent["order_id"] is None and not payment_instructions_enabled()
+          and store.pilot_target() != (intent["user_id"], intent["id"])):
         result = pay.Verification("api_unavailable")
     else:
         result = await asyncio.to_thread(

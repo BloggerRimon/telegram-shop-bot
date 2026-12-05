@@ -1,4 +1,6 @@
 """PostgreSQL storage for Binance Pay intents, verification and wallet claims."""
+import os
+import re
 import secrets
 import string
 from contextlib import contextmanager
@@ -213,15 +215,42 @@ def history(user_id=None, order_id=None, intent_id=None):
         return cur.fetchall()
 
 
+def pilot_target():
+    from binance_pay_verifier import FLY_VERIFIER_URL, remote_config
+
+    user = os.getenv("BINANCE_PAY_PILOT_TELEGRAM_ID", "")
+    intent = os.getenv("BINANCE_PAY_PILOT_INTENT_ID", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,17}", user) or not re.fullmatch(r"[1-9][0-9]{0,17}", intent):
+        return None
+    config = remote_config()
+    if config and config[0] == FLY_VERIFIER_URL:
+        return int(user), int(intent)
+    return None
+
+
+def pilot_credit_eligible(intent):
+    return bool(
+        intent and pilot_target() == (intent.get("user_id"), intent.get("id"))
+        and intent.get("status") == "ownership_verified"
+        and intent.get("amount") is not None
+        and 0 < intent["amount"] <= 1
+        and intent.get("expected_amount") == intent["amount"]
+    )
+
+
 def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=None, build_notifications=None):
     """Claim both IDs in the same transaction as the authoritative wallet state."""
+    pilot_user = intent.get("user_id") if reviewer is None and pilot_credit_eligible(intent) else None
     with database.get_conn() as conn, conn.cursor() as cur:
         cur.execute("""
             UPDATE binance_pay_intents SET status = 'credited', reviewed_by = %s
             WHERE id = %s AND check_token = %s
                 AND status IN ('ownership_verified', 'ownership_pending')
                 AND (
-                    (%s::bigint IS NULL AND status = 'ownership_verified' AND payment_final)
+                    (%s::bigint IS NULL AND status = 'ownership_verified' AND (
+                        payment_final OR (user_id = %s::bigint AND note = %s
+                            AND expected_amount = amount AND amount > 0 AND amount <= 1)
+                    ))
                     OR (%s::bigint IS NOT NULL AND note = %s
                         AND checked_at >= NOW() - INTERVAL '15 minutes')
                 )
@@ -232,7 +261,7 @@ def commit_credit(intent, ledger_id, snapshot, *, reviewer=None, observed_note=N
                 AND (expected_amount IS NULL OR expected_amount = amount)
                 AND receiver_uid = %s AND order_id = %s AND transaction_id = %s AND amount = %s
             RETURNING id
-        """, (reviewer, intent["id"], intent["check_token"], reviewer, reviewer, observed_note, reviewer,
+        """, (reviewer, intent["id"], intent["check_token"], reviewer, pilot_user, intent.get("note"), reviewer, observed_note, reviewer,
               intent["receiver_uid"], intent["order_id"], intent["transaction_id"], intent["amount"]))
         if cur.fetchone() is None:
             return False

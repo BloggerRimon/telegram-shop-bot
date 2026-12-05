@@ -408,6 +408,7 @@ def test_signed_render_retry_credits_only_the_intent_owner_once(pg, monkeypatch)
     def exchange(url, *, data, headers, **kwargs):
         from contextlib import nullcontext
         from io import BytesIO
+        from urllib3.response import HTTPResponse
         import json
 
         signed = headers["X-Pay-Signature"]
@@ -419,7 +420,7 @@ def test_signed_render_retry_credits_only_the_intent_owner_once(pg, monkeypatch)
         assert verifier.verify_request(key, data + b" ", signed, nonces, now) is None
         body, proof = verifier.verify_request(key, data, signed, nonces, now)
         assert verifier.verify_request(key, data, signed, nonces, now) is None
-        return nullcontext(SimpleNamespace(status_code=200, raw=BytesIO(body),
+        return nullcontext(SimpleNamespace(status_code=200, raw=HTTPResponse(body=BytesIO(body), preload_content=False),
                                            headers={"X-Pay-Signature": proof}))
 
     mock_post = Mock(side_effect=pay.requests.Timeout())
@@ -515,3 +516,33 @@ def test_admin_review_accepts_short_and_legacy_notes_without_rewriting_them(monk
     asyncio.run(ui.text_step(shop, update, SimpleNamespace(),
                              {"step": "binance_admin_approve", "intent_id": 1}, note))
     reviewed.assert_called_once_with(shop, claim, reviewer=42, observed_note=note)
+
+def test_one_pinned_pilot_credit_preserves_unconfirmed_finality(pg, monkeypatch):
+    monkeypatch.setenv("BINANCE_PAY_VERIFIER_URL", verifier.FLY_VERIFIER_URL)
+    monkeypatch.setenv("BINANCE_PAY_VERIFIER_SECRET", "ab" * 32)
+    monkeypatch.setenv("BINANCE_PAY_PILOT_TELEGRAM_ID", "121")
+    amount = Decimal("1")
+    target = store.open_intent(121, RECEIVER, amount)
+    other = store.open_intent(122, RECEIVER, amount)
+    monkeypatch.setenv("BINANCE_PAY_PILOT_INTENT_ID", str(target["id"]))
+
+    def verified(intent, order, tx):
+        checked = store.begin_check(intent["id"])
+        payment_time = int(intent["created_at"].timestamp() * 1000) + 1
+        return store.finish_check(checked, pay.Verification(
+            "ownership_verified", tx, amount, "123456788", payment_time, True, False, order,
+        ))
+
+    target = verified(target, ORDER, TX)
+    other = verified(other, OTHER_ORDER, TX + "2")
+    assert store.pilot_credit_eligible(target)
+    assert not store.pilot_credit_eligible(other)
+    assert not store.pilot_credit_eligible(dict(target, amount=Decimal("1.01")))
+    assert not store.commit_credit(other, 3, {})
+    assert not store.commit_credit(dict(target, note="OTHER123"), 3, {})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda ledger: store.commit_credit(target, ledger, {}), (1, 2)))
+    assert sorted(results) == [False, True]
+    saved = store.customer_intent(121, target["id"])
+    assert saved["status"] == "credited"
+    assert not saved["payment_final"]
