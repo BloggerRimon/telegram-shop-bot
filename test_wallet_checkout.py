@@ -290,3 +290,71 @@ def test_failed_customer_notice_does_not_reverse_committed_adjustment(wallet, ca
     asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), wallet))
     wallet.bot.send_message.assert_awaited_once()
     assert database.load_state()["user_wallet"]["23"] == 4.85
+
+def test_seller_one_buyer_email_setting_and_checkout(wallet, monkeypatch):
+    admin = next(iter(bot.ADMIN_IDS))
+    provider_id = "default"
+    product_id = "fixture-chatgpt-business"
+    mapping = {"api_product_id": product_id, "provider_id": provider_id, "name": "ChatGPT Business",
+               "selling_price": 3.60, "last_stock": 5, "enabled": True}
+    key = bot.seller_api_mapping_key(product_id, provider_id)
+    token = bot.api_shop_callback_token(product_id, provider_id)
+    monkeypatch.setattr(bot, "api_product_mappings", {key: mapping})
+    monkeypatch.setattr(bot, "admin_temp", {admin: {"selected_api_mapping_key": key}})
+    monkeypatch.setattr(bot, "user_state", {23: {"step": "main"}})
+    monkeypatch.setattr(bot, "user_mode", {23: "client"})
+    monkeypatch.setattr(bot, "ensure_user", Mock())
+    monkeypatch.setattr(bot, "edit_seller_api_callback_message", AsyncMock())
+    monkeypatch.setattr(bot, "send_shop_inline_with_style_fallback", AsyncMock())
+    monkeypatch.setattr(bot, "find_api_shop_mapping", lambda candidate: mapping if candidate == token else None)
+    monkeypatch.setattr(bot, "validate_api_shop_purchase", lambda *args: None)
+    provider = {"enabled": True, "configured": True, "type": "fixture", "api_key": "mock-key"}
+    monkeypatch.setattr(bot, "get_seller_api_provider", lambda _: provider)
+    monkeypatch.setattr(bot, "_validate_buyer_api_config", lambda _: provider)
+    monkeypatch.setattr(bot, "buyer_api_endpoint", lambda *args: "https://supplier.invalid/purchase")
+    post = Mock(return_value=Mock(ok=True, json=lambda: {
+        "success": True, "data": {"accounts": ["synthetic delivery"], "order_code": "synthetic"},
+    }))
+    monkeypatch.setattr(bot.requests, "post", post)
+
+    def tap(user_id, data):
+        query = SimpleNamespace(data=data, from_user=SimpleNamespace(id=user_id), answer=AsyncMock(),
+                                message=SimpleNamespace(chat_id=user_id, message_id=10, reply_text=AsyncMock()))
+        asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), wallet))
+        return query
+
+    buttons = bot.api_shop_mapping_manager_keyboard(mapping).inline_keyboard
+    labels = [row[0].text for row in buttons]
+    i = labels.index("📝 Edit Product Details")
+    assert labels[i + 1] == "📩 Buyer Input: No Input"
+    menu = buttons[i + 1][0].callback_data
+    tap(admin, menu)
+    options = bot.edit_seller_api_callback_message.await_args.args[3].inline_keyboard
+    assert [row[0].text for row in options[:2]] == ["✅ No Input", "Email"]
+    tap(admin, options[1][0].callback_data)
+    assert mapping["buyer_input"] == "email"
+    assert "📩 Buyer Input: Email" in [
+        row[0].text for row in bot.edit_seller_api_callback_message.await_args.args[3].inline_keyboard
+    ]
+    bot.sync_api_product_mapping_validity([{"id": product_id, "name": "ChatGPT Business", "stock": 4}])
+    assert mapping["buyer_input"] == "email"
+    tap(23, f"api_shop_buy_{token}")
+    assert bot.user_state[23]["step"] == "api_shop_customer_email"
+    assert "Please enter your email" in wallet.bot.send_message.await_args.args[1]
+    reply = SimpleNamespace(text="buyer@example.com", chat_id=23, message_id=11, reply_text=AsyncMock())
+    asyncio.run(bot.handle_text(SimpleNamespace(effective_user=SimpleNamespace(id=23), message=reply), wallet))
+    post.assert_not_called()
+    confirm = reply.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    tap(23, confirm)
+    tap(23, confirm)
+    post.assert_called_once()
+    assert post.call_args.kwargs["json"] == {
+        "key": "mock-key", "product_id": product_id, "quantity": 1, "lang": "en",
+        "customer_email": "buyer@example.com",
+    }
+
+    mapping["requires_customer_email"] = True
+    blocked = tap(admin, menu + ":none")
+    assert blocked.answer.await_args.kwargs["show_alert"]
+    assert mapping["buyer_input"] == "email"
+    assert bot.api_mapping_requires_customer_email({"requires_customer_email": True, "buyer_input": "none"})

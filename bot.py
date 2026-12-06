@@ -8527,7 +8527,7 @@ def render_api_shop_mapping_detail(mapping_key: str, mapping: dict) -> str:
         f"<b>Category:</b> {escape_html(_api_mapping_category_name(mapping))}\n"
         f"{pricing_text}\n"
         f"<b>Last stock:</b> {escape_html(_api_mapping_stock_text(mapping))}\n"
-        f"<b>Requires customer email:</b> {'Yes' if _buyer_api_bool_value(mapping.get('requires_customer_email')) else 'No'}\n"
+        f"<b>Requires customer email:</b> {'Yes' if api_mapping_requires_customer_email(mapping) else 'No'}\n"
         f"<b>Slot product:</b> {'Yes' if _buyer_api_bool_value(mapping.get('is_slot_product')) else 'No'}\n"
         f"<b>Icon:</b> {escape_html(icon_status)}\n"
         f"<b>Custom name:</b> {custom_name_status}\n"
@@ -8561,6 +8561,12 @@ def api_shop_mapping_manager_keyboard(mapping: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🎨 Set Icon", callback_data="seller_api_shop_icon")],
         [InlineKeyboardButton("🧹 Clear Icon", callback_data="seller_api_shop_icon_clear")],
         [InlineKeyboardButton("📝 Edit Product Details", callback_data="seller_api_shop_details")],
+        [InlineKeyboardButton(
+            "📩 Buyer Input: " + ("Email" if api_mapping_requires_customer_email(mapping) else "No Input"),
+            callback_data="seller_api_shop_input_" + api_shop_callback_token(
+                mapping.get("api_product_id"), mapping_provider_id(mapping),
+            ),
+        )],
         [InlineKeyboardButton("🧹 Clear Product Details", callback_data="seller_api_shop_details_clear")],
         [InlineKeyboardButton("🌐 Edit Translations", callback_data="seller_api_shop_i18n")],
         [InlineKeyboardButton("🗑 Remove From Shop", callback_data="seller_api_shop_remove")],
@@ -12414,7 +12420,8 @@ def api_shop_product_details_keyboard(mapping: dict, styled: bool = True, user_i
         requires_email = api_mapping_requires_customer_email(mapping)
         rows.append([make_styled_inline_button(
             _jero_buy_label(mapping, user_id) or (
-                f"📧 {t(user_id, 'activation_info_button')}" if requires_email else f"🛒 {t(user_id, 'buy_now')}"
+                f"📧 {t(user_id, 'activation_info_button')}"
+                if api_mapping_supplier_requires_customer_email(mapping) else f"🛒 {t(user_id, 'buy_now')}"
             ),
             callback_data=f"api_shop_buy_{token}",
             style="success" if styled else None,
@@ -12507,12 +12514,17 @@ def parse_customer_emails(value: str) -> list:
     ]
 
 
-def api_mapping_requires_customer_email(mapping: dict) -> bool:
+def api_mapping_supplier_requires_customer_email(mapping: dict) -> bool:
     mapping = mapping or {}
     return any(_buyer_api_bool_value(mapping.get(key)) for key in (
         "requires_customer_email", "requiresCustomerEmail",
         "is_slot_product", "isSlotProduct",
     ))
+
+
+def api_mapping_requires_customer_email(mapping: dict) -> bool:
+    return (api_mapping_supplier_requires_customer_email(mapping)
+            or (mapping or {}).get("buyer_input") == "email")
 
 
 def validate_api_shop_purchase(mapping: dict, quantity: int, user_id: int = None) -> str:
@@ -17685,6 +17697,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"{t(user_id, 'enter_emails', quantity=expected_quantity)}"
             )
             return
+        mapping = find_api_shop_mapping(callback_token)
+        if mapping and mapping.get("buyer_input") == "email" and not api_mapping_supplier_requires_customer_email(mapping):
+            nonce = secrets.token_hex(8)
+            user_state[user_id] = {
+                "step": "api_shop_email_confirm", "api_callback_token": callback_token,
+                "qty": quantity, "customer_emails": customer_emails, "nonce": nonce,
+            }
+            total = wallet_usd(Decimal(str(api_shop_mapping_price(mapping))) * quantity)
+            email_summary = ", ".join(escape_html(email) for email in customer_emails)
+            await update.message.reply_text(
+                f"<b>{escape_html(api_mapping_display_name(mapping))}</b>\n\n"
+                f"Email: {email_summary}\n"
+                f"{t(user_id, 'total')}: {format_money(total)}",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ Confirm Order", callback_data=f"api_shop_email_confirm_{nonce}")],
+                    [InlineKeyboardButton(f"❌ {t(user_id, 'cancel')}", callback_data=f"api_shop_email_cancel_{nonce}")],
+                ]),
+            )
+            return
         await process_api_shop_purchase(
             context, user_id, callback_token, quantity, customer_emails, wallet_request_key(update)
         )
@@ -20062,6 +20094,37 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "✅ <b>Mapped product icon cleared.</b>\n\n" + render_api_shop_mapping_detail(mapping_key, mapping),
             api_shop_mapping_manager_keyboard(mapping),
         )
+        return
+
+    if data.startswith("seller_api_shop_input_"):
+        token, _, choice = data.removeprefix("seller_api_shop_input_").partition(":")
+        mapping_key, mapping = selected_saved_api_shop_mapping(user_id)
+        if (not mapping or _buyer_api_bool_value(mapping.get("seller_missing"))
+                or token != api_shop_callback_token(mapping.get("api_product_id"), mapping_provider_id(mapping))):
+            await query.answer("Open the product again to edit its buyer input.", show_alert=True)
+            return
+        if choice in {"none", "email"}:
+            if choice == "none" and api_mapping_supplier_requires_customer_email(mapping):
+                await query.answer("This supplier requires a buyer email.", show_alert=True)
+                return
+            if choice == "email" and is_jero_mapping(mapping):
+                await query.answer("This supplier uses its own checkout input.", show_alert=True)
+                return
+            mapping["buyer_input"] = choice
+            await edit_seller_api_callback_message(
+                query, user_id, render_api_shop_mapping_detail(mapping_key, mapping),
+                api_shop_mapping_manager_keyboard(mapping),
+            )
+        elif not choice:
+            email = api_mapping_requires_customer_email(mapping)
+            await edit_seller_api_callback_message(
+                query, user_id, "📩 <b>Buyer Input</b>",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton(("✅ " if not email else "") + "No Input", callback_data=f"{data}:none")],
+                    [InlineKeyboardButton(("✅ " if email else "") + "Email", callback_data=f"{data}:email")],
+                    [InlineKeyboardButton("⬅️ Back", callback_data="seller_api_shop_detail")],
+                ]),
+            )
         return
 
     if data == "seller_api_shop_details":
@@ -22734,6 +22797,29 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"❌ <b>{t(user_id, 'cancel')}</b>",
             shop_return_keyboard(user_id=user_id),
             shop_return_keyboard(styled=False, user_id=user_id),
+        )
+        return
+
+    if data.startswith("api_shop_email_cancel_"):
+        state = user_state.get(user_id, {})
+        if state.get("step") != "api_shop_email_confirm" or data != f"api_shop_email_cancel_{state.get('nonce')}":
+            return
+        user_state[user_id] = {"step": "main"}
+        data = f"api_shop_view_{state['api_callback_token']}"
+
+    if data.startswith("api_shop_email_confirm_"):
+        state = user_state.get(user_id, {})
+        if (state.get("step") != "api_shop_email_confirm"
+                or data != f"api_shop_email_confirm_{state.get('nonce')}"):
+            return
+        mapping = find_api_shop_mapping(state["api_callback_token"])
+        if not mapping or not api_mapping_requires_customer_email(mapping):
+            await query.message.reply_text(t(user_id, "product_no_longer_available"))
+            return
+        user_state[user_id] = {"step": "main"}
+        await process_api_shop_purchase(
+            context, user_id, state["api_callback_token"], state["qty"],
+            state["customer_emails"], wallet_request_key(query),
         )
         return
 
