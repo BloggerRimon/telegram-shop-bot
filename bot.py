@@ -8567,12 +8567,22 @@ def api_shop_mapping_manager_keyboard(mapping: dict) -> InlineKeyboardMarkup:
                 mapping.get("api_product_id"), mapping_provider_id(mapping),
             ),
         )],
+        [InlineKeyboardButton(
+            f"📦 Stock Display: {api_mapping_stock_display_label(mapping)}",
+            callback_data="seller_api_shop_stock_" + api_shop_callback_token(
+                mapping.get("api_product_id"), mapping_provider_id(mapping),
+            ),
+        )],
         [InlineKeyboardButton("🧹 Clear Product Details", callback_data="seller_api_shop_details_clear")],
         [InlineKeyboardButton("🌐 Edit Translations", callback_data="seller_api_shop_i18n")],
         [InlineKeyboardButton("🗑 Remove From Shop", callback_data="seller_api_shop_remove")],
         [InlineKeyboardButton("⬅️ Back", callback_data="seller_api_shop_return")],
     ])
     return InlineKeyboardMarkup(rows)
+
+
+def api_mapping_stock_display_label(mapping: dict) -> str:
+    return "Show ∞ when API returns 999999" if mapping.get("stock_display") == "infinity" else "Follow API"
 
 
 def api_shop_mapping_category_keyboard() -> InlineKeyboardMarkup:
@@ -12324,6 +12334,11 @@ def api_shop_mapping_details_html(mapping: dict, user_id: int = None) -> str:
     return t(user_id, "default_details")
 
 
+def api_stock_displays_infinity(mapping: dict, stock) -> bool:
+    return (stock == 999999 and mapping.get("stock_display") == "infinity"
+            and _buyer_api_numeric_value(mapping.get("last_stock")) == 999999)
+
+
 def api_shop_product_row(mapping: dict, styled: bool = True, user_id: int = None) -> list:
     if not is_api_shop_mapping_visible(mapping):
         return []
@@ -12337,6 +12352,8 @@ def api_shop_product_row(mapping: dict, styled: bool = True, user_id: int = None
                        else f"🔔 {t(user_id, 'notify_soon')}")
     elif stock is None:
         stock_label = f"📦 {t(user_id, 'stock')}"
+    elif api_stock_displays_infinity(mapping, stock):
+        stock_label = "📦 ∞"
     else:
         stock_text = str(int(stock)) if float(stock).is_integer() else str(stock)
         stock_label = f"📦 {stock_text} {t(user_id, 'pcs')}"
@@ -12387,7 +12404,10 @@ def render_api_shop_product_details(mapping: dict, user_id: int = None) -> str:
     selling_price = _buyer_api_numeric_value(mapping.get("selling_price"))
     stock = displayed_supplier_stock(mapping)
     details_text = api_shop_mapping_details_html(mapping, user_id)
-    if stock is None:
+    unlimited = api_stock_displays_infinity(mapping, stock)
+    if unlimited:
+        stock_text = "∞"
+    elif stock is None:
         stock_text = "N/A"
     elif float(stock).is_integer():
         stock_text = str(int(stock))
@@ -12403,7 +12423,7 @@ def render_api_shop_product_details(mapping: dict, user_id: int = None) -> str:
         f"{product_icon_html(mapping)} <b>{t(user_id, 'product_details')}</b>\n\n"
         f"<b>{t(user_id, 'name')}:</b> {escape_html(name)}\n"
         f"<b>{t(user_id, 'price')}:</b> {format_money(selling_price)}\n"
-        f"<b>{t(user_id, 'stock')}:</b> {escape_html(stock_text)}{' ' + t(user_id, 'pcs') if stock is not None else ''}\n"
+        f"<b>{t(user_id, 'stock')}:</b> {escape_html(stock_text)}{' ' + t(user_id, 'pcs') if stock is not None and not unlimited else ''}\n"
         f"{availability_line}"
         f"{activation_line}"
         f"<b>{t(user_id, 'delivery')}:</b> {t(user_id, 'instant_after_purchase')}\n\n"
@@ -20094,6 +20114,37 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "✅ <b>Mapped product icon cleared.</b>\n\n" + render_api_shop_mapping_detail(mapping_key, mapping),
             api_shop_mapping_manager_keyboard(mapping),
         )
+        return
+
+    if data.startswith("seller_api_shop_stock_"):
+        token, _, choice = data.removeprefix("seller_api_shop_stock_").partition(":")
+        with shop_order_lock:
+            mapping_key, mapping = selected_saved_api_shop_mapping(user_id)
+            valid = (mapping and not _buyer_api_bool_value(mapping.get("seller_missing"))
+                     and token == api_shop_callback_token(mapping.get("api_product_id"), mapping_provider_id(mapping)))
+            if valid and choice in {"api", "infinity"}:
+                mapping["stock_display"] = choice
+        if not valid:
+            await query.answer("Open the product again to edit stock display.", show_alert=True)
+            return
+        if choice in {"api", "infinity"}:
+            await edit_seller_api_callback_message(
+                query, user_id, render_api_shop_mapping_detail(mapping_key, mapping),
+                api_shop_mapping_manager_keyboard(mapping),
+            )
+        elif not choice:
+            selected = api_mapping_stock_display_label(mapping)
+            options = ("api", "infinity")
+            await edit_seller_api_callback_message(
+                query, user_id, "📦 <b>Stock Display</b>",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        ("✅ " if label == selected else "") + label, callback_data=f"{data}:{option}",
+                    )]
+                    for option in options
+                    for label in (api_mapping_stock_display_label({"stock_display": option}),)
+                ] + [[InlineKeyboardButton("⬅️ Back", callback_data="seller_api_shop_detail")]]),
+            )
         return
 
     if data.startswith("seller_api_shop_input_"):

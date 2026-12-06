@@ -102,3 +102,49 @@ class CheckoutTests(Phase15StateMixin,unittest.IsolatedAsyncioTestCase):
     def test_new_support_order_records_provider(self):
         order=bot.add_api_pending_support_order_record(self.user_id,self.mapping,1,3.6,3.6,'timeout')
         self.assertEqual(order['provider_id'],'seller_2')
+
+
+def test_stock_display_override_survives_catalog_refresh(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    admin = next(iter(bot.ADMIN_IDS))
+    key = "73"
+    mapping = {"api_product_id": key, "provider_id": "default",
+               "name": "Slot ChatGPT Business 1 Month", "selling_price": 5,
+               "enabled": True, "last_stock": 999999, "category_id": "test"}
+    other = dict(mapping, api_product_id="74")
+    monkeypatch.setattr(bot, "api_product_mappings", {key: mapping, "74": other})
+    monkeypatch.setattr(bot, "admin_temp", {admin: {"selected_api_mapping_key": key}})
+    monkeypatch.setattr(bot, "ensure_user", Mock())
+    monkeypatch.setattr(bot, "edit_seller_api_callback_message", AsyncMock())
+    monkeypatch.setattr(bot, "is_api_shop_mapping_visible", lambda _: True)
+    monkeypatch.setattr(bot, "get_seller_api_provider_status", lambda _: {})
+    query = SimpleNamespace(from_user=SimpleNamespace(id=admin), answer=AsyncMock(),
+                            message=SimpleNamespace(chat_id=admin))
+    menu = next(row[0] for row in bot.api_shop_mapping_manager_keyboard(mapping).inline_keyboard
+                if "Stock Display" in row[0].text)
+    assert "Follow API" in menu.text
+    query.data = menu.callback_data
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), None))
+    options = bot.edit_seller_api_callback_message.await_args.args[3].inline_keyboard
+    assert options[0][0].text == "✅ Follow API"
+    query.data = options[1][0].callback_data
+    assert len(query.data.encode()) <= 64
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), None))
+    assert mapping["stock_display"] == "infinity"
+
+    for stock, list_label, details in [
+        (999999, "📦 ∞", "∞"),
+        (8, "📦 8 Pcs", "8 Pcs"),
+        (0, "Notify", "0 Pcs"),
+        (999999, "📦 ∞", "∞"),
+    ]:
+        bot.sync_api_product_mapping_validity([{"id": key, "stock": stock}], allow_missing=False)
+        assert mapping["last_stock"] == stock
+        assert list_label.lower() in bot.api_shop_product_row(mapping)[0][0].text.lower()
+        assert f"<b>Stock:</b> {details}\n" in bot.render_api_shop_product_details(mapping)
+    assert "999999 Pcs" in bot.api_shop_product_row(other)[0][0].text
+    assert "<b>Stock:</b> 999999 Pcs" in bot.render_api_shop_product_details(other)
+    assert "<b>Stock:</b> N/A" in bot.render_api_shop_product_details(dict(mapping, last_stock=None))
