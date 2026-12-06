@@ -148,3 +148,19 @@ def test_stock_display_override_survives_catalog_refresh(monkeypatch):
     assert "999999 Pcs" in bot.api_shop_product_row(other)[0][0].text
     assert "<b>Stock:</b> 999999 Pcs" in bot.render_api_shop_product_details(other)
     assert "<b>Stock:</b> N/A" in bot.render_api_shop_product_details(dict(mapping, last_stock=None))
+
+
+def test_stock_display_initialization_only_sets_exact_mapping(monkeypatch):
+    target = {"api_product_id": "73", "provider_id": "default"}
+    other = {"api_product_id": "73", "provider_id": "seller_2"}
+    monkeypatch.setattr(bot, "api_product_mappings", {
+        bot.seller_api_mapping_key("73"): target,
+        bot.seller_api_mapping_key("73", "seller_2"): other,
+    })
+    monkeypatch.setenv("SELLER_API_INFINITY_STOCK_LISTING", "default:73")
+    assert bot.initialize_api_stock_display_override()
+    assert target["stock_display"] == "infinity"
+    assert "stock_display" not in other
+    target["stock_display"] = "api"
+    assert not bot.initialize_api_stock_display_override()
+    assert target["stock_display"] == "api"

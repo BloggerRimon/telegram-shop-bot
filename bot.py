@@ -8581,6 +8581,19 @@ def api_shop_mapping_manager_keyboard(mapping: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def initialize_api_stock_display_override() -> bool:
+    provider, separator, product = os.getenv("SELLER_API_INFINITY_STOCK_LISTING", "").partition(":")
+    if not (provider and separator and product):
+        return False
+    with shop_order_lock:
+        mapping = api_product_mappings.get(seller_api_mapping_key(product, provider))
+        if (not mapping or mapping_provider_id(mapping) != provider
+                or str(mapping.get("api_product_id")) != product or "stock_display" in mapping):
+            return False
+        mapping["stock_display"] = "infinity"
+        return True
+
+
 def api_mapping_stock_display_label(mapping: dict) -> str:
     return "Show ∞ when API returns 999999" if mapping.get("stock_display") == "infinity" else "Follow API"
 
@@ -17224,6 +17237,8 @@ async def post_init(application):
             await process_cryptomus_admin_alerts()
             await asyncio.sleep(2)
         print("Production cutover hold released")
+    if initialize_api_stock_display_override():
+        save_bot_state_strict()
     await application.bot.set_my_commands([
         BotCommand("start", "Start bot"),
         BotCommand("shop", "Open shop"),
