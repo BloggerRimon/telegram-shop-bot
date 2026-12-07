@@ -2795,7 +2795,8 @@ def seller_api_resolve_product(public_product_id: str):
         if not is_manual_delivery_product(product) and seller_api_public_local_product_id(product_id) == public_product_id:
             return "local", str(product_id), product
     for mapping_key, mapping in api_product_mappings.items():
-        if isinstance(mapping, dict) and seller_api_public_mapped_product_id(mapping) == public_product_id:
+        if (isinstance(mapping, dict) and not is_admin_business_invite(mapping)
+                and seller_api_public_mapped_product_id(mapping) == public_product_id):
             return "api", str(mapping_key), mapping
     return None, None, None
 
@@ -2815,7 +2816,7 @@ def seller_api_product_item(product_type: str, internal_id: str, product: dict, 
             "requires_customer_email", "requiresCustomerEmail", "is_slot_product", "isSlotProduct",
         ))
     else:
-        if not is_api_shop_mapping_visible(product):
+        if is_admin_business_invite(product) or not is_api_shop_mapping_visible(product):
             return None
         price = safe_decimal((product or {}).get("selling_price"))
         stock_value = api_shop_mapping_stock(product)
@@ -7648,6 +7649,8 @@ def _sync_api_product_mapping_validity_unlocked(
         if mapping_provider_id(mapping) != provider_id:
             continue
         api_product_id = _saved_api_mapping_identity(mapping_key, mapping)
+        if is_admin_business_invite(mapping):
+            continue
         current_product = current_products.get(api_product_id)
         if current_product is None:
             if not allow_missing:
@@ -10100,6 +10103,12 @@ def ops_button(label, route):
 
 def order_review_keyboard(order):
     order_id = order["id"]
+    if order.get("business_invite") and order.get("status") == "Processing":
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("Mark Invite Sent", callback_data=f"business_invite_sent:{order_id}")],
+            [ops_button("Check Order", f"order:{order_id}"),
+             ops_button("Customer Profile", f"profile:{order['user_id']}")],
+        ])
     return styled_admin_keyboard([
         [ops_button("🔍 Check Order", f"order:{order_id}"),
          ops_button("👤 Customer Profile", f"profile:{order['user_id']}")],
@@ -12279,6 +12288,25 @@ def render_shop_menu_text(user_id: int = None, context: dict = None, result_coun
 SELLER_ONE_BUSINESS_SLOT_ID = "w1_6b0ea7edd2a88a90e4919d5d"
 
 
+def is_admin_business_invite(mapping: dict) -> bool:
+    return (str((mapping or {}).get("api_product_id")) == SELLER_ONE_BUSINESS_SLOT_ID
+            and mapping_provider_id(mapping) == "default"
+            and mapping.get("business_invite_capacity") == "unlimited")
+
+
+def initialize_admin_business_invite() -> bool:
+    if os.getenv("SELLER_ONE_BUSINESS_INVITE_CAPACITY") != "unlimited":
+        return False
+    with shop_order_lock:
+        mapping = api_product_mappings.get(SELLER_ONE_BUSINESS_SLOT_ID)
+        if not mapping or not is_seller_one_business_activation(mapping) or is_admin_business_invite(mapping):
+            return False
+        mapping.update(enabled=True, seller_missing=False, selling_price=4.0,
+                       custom_name="ChatGPT Business Slot · 1 Month",
+                       business_invite_capacity="unlimited")
+        return True
+
+
 def is_seller_one_business_activation(mapping: dict) -> bool:
     return (mapping_provider_id(mapping) == "default"
             and str(mapping.get("api_product_id")) in {"73", SELLER_ONE_BUSINESS_SLOT_ID})
@@ -12314,7 +12342,8 @@ def is_api_shop_mapping_visible(mapping: dict) -> bool:
         or not _buyer_api_bool_value(mapping.get("enabled"))
     ):
         return False
-    if os.getenv("SELLER_ONE_BUSINESS_ACTIVATION_PAUSED") == "1" and is_seller_one_business_activation(mapping):
+    if (os.getenv("SELLER_ONE_BUSINESS_ACTIVATION_PAUSED") == "1"
+            and is_seller_one_business_activation(mapping) and not is_admin_business_invite(mapping)):
         return False
     api_product_id = str(mapping.get("api_product_id") or "").strip()
     category_id = str(mapping.get("category_id") or "").strip()
@@ -12392,8 +12421,10 @@ def api_shop_product_row(mapping: dict, styled: bool = True, user_id: int = None
     name = localized_api_product_name(mapping, user_id)
     selling_price = _buyer_api_numeric_value(mapping.get("selling_price"))
     stock = _buyer_api_numeric_value(mapping.get("last_stock"))
-    out_of_stock = stock is not None and stock <= 0
-    if out_of_stock:
+    out_of_stock = not is_admin_business_invite(mapping) and stock is not None and stock <= 0
+    if is_admin_business_invite(mapping):
+        stock_label = "📦 ∞"
+    elif out_of_stock:
         stock_label = (f"❌ {t(user_id, 'out_of_stock')}" if is_jero_mapping(mapping)
                        else f"🔔 {t(user_id, 'notify_soon')}")
     elif stock is None:
@@ -12450,7 +12481,8 @@ def render_api_shop_product_details(mapping: dict, user_id: int = None) -> str:
     selling_price = _buyer_api_numeric_value(mapping.get("selling_price"))
     stock = displayed_supplier_stock(mapping)
     details_text = api_shop_mapping_details_html(mapping, user_id)
-    unlimited = api_stock_displays_infinity(mapping, stock)
+    manual_invite = is_admin_business_invite(mapping)
+    unlimited = manual_invite or api_stock_displays_infinity(mapping, stock)
     if unlimited:
         stock_text = "∞"
     elif stock is None:
@@ -12459,12 +12491,13 @@ def render_api_shop_product_details(mapping: dict, user_id: int = None) -> str:
         stock_text = str(int(stock))
     else:
         stock_text = str(stock)
-    availability_line = f"<b>{t(user_id, 'currently_unavailable')}</b>\n" if stock is not None and stock <= 0 else ""
+    availability_line = f"<b>{t(user_id, 'currently_unavailable')}</b>\n" if not manual_invite and stock is not None and stock <= 0 else ""
     activation_line = (
         f"📧 <b>{t(user_id, 'slot_email_required')}</b>\n\n"
         if api_mapping_requires_customer_email(mapping)
         else ""
     )
+    delivery = "Workspace invite by email." if manual_invite else t(user_id, "instant_after_purchase")
     return (
         f"{product_icon_html(mapping)} <b>{t(user_id, 'product_details')}</b>\n\n"
         f"<b>{t(user_id, 'name')}:</b> {escape_html(name)}\n"
@@ -12472,7 +12505,7 @@ def render_api_shop_product_details(mapping: dict, user_id: int = None) -> str:
         f"<b>{t(user_id, 'stock')}:</b> {escape_html(stock_text)}{' ' + t(user_id, 'pcs') if stock is not None and not unlimited else ''}\n"
         f"{availability_line}"
         f"{activation_line}"
-        f"<b>{t(user_id, 'delivery')}:</b> {t(user_id, 'instant_after_purchase')}\n\n"
+        f"<b>{t(user_id, 'delivery')}:</b> {delivery}\n\n"
         f"<b>{t(user_id, 'details')}:</b>\n{details_text}"
     )
 
@@ -12481,18 +12514,18 @@ def api_shop_product_details_keyboard(mapping: dict, styled: bool = True, user_i
     back_callback = "back_shop_cards"
     rows = []
     stock = api_shop_mapping_stock(mapping)
-    if is_api_shop_mapping_visible(mapping) and stock != 0:
+    if is_api_shop_mapping_visible(mapping) and (is_admin_business_invite(mapping) or stock != 0):
         token = api_shop_callback_token(mapping.get("api_product_id"), mapping_provider_id(mapping))
         requires_email = api_mapping_requires_customer_email(mapping)
         rows.append([make_styled_inline_button(
             _jero_buy_label(mapping, user_id) or (
                 f"📧 {t(user_id, 'activation_info_button')}"
-                if api_mapping_supplier_requires_customer_email(mapping) else f"🛒 {t(user_id, 'buy_now')}"
+                if api_mapping_supplier_requires_customer_email(mapping) and not is_admin_business_invite(mapping) else f"🛒 {t(user_id, 'buy_now')}"
             ),
             callback_data=f"api_shop_buy_{token}",
             style="success" if styled else None,
         )])
-        if requires_email:
+        if requires_email and not is_admin_business_invite(mapping):
             quantity_buttons = []
             for quantity in (2, 3, 5, 10):
                 if stock is not None and stock < quantity:
@@ -12598,6 +12631,8 @@ def validate_api_shop_purchase(mapping: dict, quantity: int, user_id: int = None
         return t(user_id, "product_unavailable")
     if not is_api_shop_mapping_visible(mapping):
         return t(user_id, "product_no_longer_available")
+    if is_admin_business_invite(mapping):
+        return "" if type(quantity) is int and quantity == 1 else t(user_id, "invalid_quantity")
     try:
         provider = get_seller_api_provider(mapping_provider_id(mapping))
     except BuyerAPIError:
@@ -13381,7 +13416,7 @@ async def notify_admin_api_purchase_success(
             print(f"Mapped purchase success alert failed for admin_id={admin_id}: {type(exc).__name__}")
 
 
-def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key):
+def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key, *, invite_email=None):
     with topup_credit_lock:
         balance = wallet_balance_usd(user_id)
         amount = wallet_usd(total)
@@ -13393,6 +13428,14 @@ def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total
             "order_id": order["id"], "product_type": "api", "api_product_id": mapping.get("api_product_id"),
             "qty": quantity, "wallet_request_key": request_key,
         })
+        if invite_email is not None:
+            if not is_admin_business_invite(mapping) or validate_api_shop_purchase(mapping, quantity, user_id):
+                discard_wallet_records(user_id, tx, order)
+                return None
+            order.update(status="Processing", business_invite=True, activation_emails=[invite_email])
+            order.pop("failure_category", None)
+            tx.update(status="Completed")
+            tx["meta"]["fulfillment_status"] = "processing"
         user_wallet[user_id] = float(balance - amount)
         saved = False
         try:
@@ -13404,6 +13447,55 @@ def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total
             discard_wallet_records(user_id, tx, order)
             return None
         return order, tx
+
+
+async def confirm_admin_business_invite(context, user_id, mapping, state):
+    price = wallet_usd(api_shop_mapping_price(mapping))
+    emails = state.get("customer_emails", [])
+    if (state.get("qty") != 1 or len(emails) != 1 or not is_valid_customer_email(emails[0])
+            or Decimal(state.get("business_invite_total", "0")) != price):
+        await context.bot.send_message(user_id, "Please reopen the product to confirm your email and total.")
+        return
+    reservation = reserve_mapped_wallet_purchase(
+        user_id, mapping, 1, float(price), float(price),
+        f"business-invite:{user_id}:{state['nonce']}", invite_email=emails[0],
+    )
+    if reservation is None:
+        await context.bot.send_message(user_id, "This order could not be placed. Check your wallet and try again.")
+        return
+    order, _ = reservation
+    notice = (f"ChatGPT Business invite · Order #{order['id']}\n"
+              f"Buyer: {format_user_link(user_id)} (<code>{user_id}</code>)\n"
+              f"Activation email: <code>{escape_html(emails[0])}</code>\nQuantity: 1")
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_message(admin_id, notice, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("Mark Invite Sent", callback_data=f"business_invite_sent:{order['id']}")],
+            ]))
+        except TelegramError as exc:
+            print(f"Business invite admin alert failed: {type(exc).__name__}")
+    await context.bot.send_message(
+        user_id, "Your order is processing. We’ll notify you when your invite is sent."
+    )
+
+
+def mark_business_invite_sent(order_id):
+    with topup_credit_lock:
+        order = find_order_by_id(order_id)
+        if (not order or not order.get("business_invite") or order.get("status") != "Processing"
+                or order.get("provider_id") != "default" or order.get("api_product_id") != SELLER_ONE_BUSINESS_SLOT_ID):
+            return None
+        previous = dict(order)
+        order.update(status="Invite Sent", updated_at=now_dt())
+        _sync_manual_order_to_user(order)
+        try:
+            save_bot_state_strict()
+        except Exception:
+            order.clear()
+            order.update(previous)
+            _sync_manual_order_to_user(order)
+            raise
+        return order
 
 
 def order_delivery_failed_text(order_id):
@@ -13531,7 +13623,7 @@ async def continue_api_shop_purchase(context, user_id: int, callback_token: str,
         provider = get_seller_api_provider(provider_id)
     except BuyerAPIError:
         provider = None
-    if not provider or not provider.get("enabled") or not provider.get("configured"):
+    if not is_admin_business_invite(mapping) and (not provider or not provider.get("enabled") or not provider.get("configured")):
         await notify_unavailable_api_provider(context, user_id, mapping)
         return False
     validation_error = validate_api_shop_purchase(mapping, quantity, user_id)
@@ -13607,6 +13699,9 @@ async def process_api_shop_purchase(
         return False
     if mapping is None:
         await context.bot.send_message(user_id, f"❌ {t(user_id, 'product_no_longer_available')}")
+        return False
+    if is_admin_business_invite(mapping):
+        await context.bot.send_message(user_id, "Open the product and confirm your activation email first.")
         return False
     provider_id = mapping_provider_id(mapping)
     try:
@@ -17272,6 +17367,8 @@ async def post_init(application):
         print("Production cutover hold released")
     if migrate_paused_seller_one_business_mapping():
         save_bot_state_strict()
+    if initialize_admin_business_invite():
+        save_bot_state_strict()
     if initialize_api_stock_display_override():
         save_bot_state_strict()
     await application.bot.set_my_commands([
@@ -17768,13 +17865,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         mapping = find_api_shop_mapping(callback_token)
-        if mapping and mapping.get("buyer_input") == "email" and not api_mapping_supplier_requires_customer_email(mapping):
+        if mapping and (is_admin_business_invite(mapping)
+                        or (mapping.get("buyer_input") == "email"
+                            and not api_mapping_supplier_requires_customer_email(mapping))):
             nonce = secrets.token_hex(8)
             user_state[user_id] = {
                 "step": "api_shop_email_confirm", "api_callback_token": callback_token,
                 "qty": quantity, "customer_emails": customer_emails, "nonce": nonce,
             }
             total = wallet_usd(Decimal(str(api_shop_mapping_price(mapping))) * quantity)
+            if is_admin_business_invite(mapping):
+                user_state[user_id]["business_invite_total"] = str(total)
             email_summary = ", ".join(escape_html(email) for email in customer_emails)
             await update.message.reply_text(
                 f"<b>{escape_html(api_mapping_display_name(mapping))}</b>\n\n"
@@ -22901,6 +23002,20 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if data.startswith("business_invite_sent:"):
+        if not is_admin(user_id):
+            return
+        order_id = data.partition(":")[2]
+        if not re.fullmatch(r"[0-9]{1,12}", order_id):
+            return
+        order = mark_business_invite_sent(int(order_id))
+        if order:
+            await context.bot.send_message(
+                order["user_id"], f"Your workspace invite for order #{order['id']} was sent. Please check your inbox."
+            )
+            await query.message.reply_text("Invite Sent.")
+        return
+
     if data.startswith("api_shop_email_cancel_"):
         state = user_state.get(user_id, {})
         if state.get("step") != "api_shop_email_confirm" or data != f"api_shop_email_cancel_{state.get('nonce')}":
@@ -22918,6 +23033,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(t(user_id, "product_no_longer_available"))
             return
         user_state[user_id] = {"step": "main"}
+        if is_admin_business_invite(mapping):
+            await confirm_admin_business_invite(context, user_id, mapping, state)
+            return
         await process_api_shop_purchase(
             context, user_id, state["api_callback_token"], state["qty"],
             state["customer_emails"], wallet_request_key(query),

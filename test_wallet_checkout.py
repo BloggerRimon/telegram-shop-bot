@@ -358,3 +358,63 @@ def test_seller_one_buyer_email_setting_and_checkout(wallet, monkeypatch):
     assert blocked.answer.await_args.kwargs["show_alert"]
     assert mapping["buyer_input"] == "email"
     assert bot.api_mapping_requires_customer_email({"requires_customer_email": True, "buyer_input": "none"})
+
+
+def test_admin_business_invite_checkout_and_notification_once(wallet, monkeypatch):
+    user = 23
+    admin = next(iter(bot.ADMIN_IDS))
+    target = bot.SELLER_ONE_BUSINESS_SLOT_ID
+    mapping = {"api_product_id": target, "provider_id": "default", "name": "ChatGPT Business Slot · 1 Month",
+               "selling_price": 4, "last_stock": 0, "enabled": True,
+               "category_id": bot.DEFAULT_CATEGORY_ID, "requires_customer_email": True,
+               "business_invite_capacity": "unlimited"}
+    monkeypatch.setattr(bot, "api_product_mappings", {target: mapping})
+    monkeypatch.setattr(bot, "user_wallet", {user: 10.0})
+    monkeypatch.setattr(bot, "user_state", {user: {"step": "main"}})
+    monkeypatch.setattr(bot, "user_mode", {user: "client"})
+    monkeypatch.setattr(bot, "ensure_user", Mock())
+    monkeypatch.setattr(bot, "send_shop_inline_with_style_fallback", AsyncMock())
+    monkeypatch.setattr(bot, "purchase_buyer_api_product", Mock(side_effect=AssertionError("supplier purchase")))
+    monkeypatch.setattr(bot, "get_seller_api_provider", Mock(return_value={"enabled": False, "configured": False}))
+    monkeypatch.setenv("SELLER_ONE_BUSINESS_ACTIVATION_PAUSED", "1")
+    bot.sync_api_product_mapping_validity([], provider_id="default")
+    assert bot.is_api_shop_mapping_visible(mapping)
+    assert "📦 ∞" in bot.api_shop_product_row(mapping)[0][0].text
+    details = bot.render_api_shop_product_details(mapping)
+    assert "<b>Delivery:</b> Workspace invite by email." in details
+    assert "Instant delivery" not in details
+    assert bot.seller_api_resolve_product(bot.seller_api_public_mapped_product_id(mapping)) == (None, None, None)
+    assert bot.seller_api_product_item("api", target, mapping, "en") is None
+
+    def tap(user_id, data):
+        q = SimpleNamespace(data=data, from_user=SimpleNamespace(id=user_id), answer=AsyncMock(),
+                            message=SimpleNamespace(chat_id=user_id, message_id=10, reply_text=AsyncMock()))
+        asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=q), wallet))
+
+    token = bot.api_shop_callback_token(target)
+    tap(user, f"api_shop_buy_{token}")
+    assert bot.user_state[user]["step"] == "api_shop_customer_email"
+    reply = SimpleNamespace(text="buyer@example.com", chat_id=user, message_id=11, reply_text=AsyncMock())
+    asyncio.run(bot.handle_text(SimpleNamespace(effective_user=SimpleNamespace(id=user), message=reply), wallet))
+    draft = reply.reply_text.await_args
+    assert "buyer@example.com" in draft.args[0] and "$4.00" in draft.args[0]
+    key = draft.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    tap(user, key)
+    tap(user, key)
+    bot.purchase_buyer_api_product.assert_not_called()
+    assert bot.wallet_balance_usd(user) == Decimal("6.00")
+    saved = database.load_state()
+    order, = saved["all_orders"]
+    assert order["status"] == "Processing"
+    assert len(saved["all_transactions"]) == 1
+    alerts = [c for c in wallet.bot.send_message.await_args_list if "Mark Invite Sent" in str(c)]
+    assert len(alerts) == len(bot.ADMIN_IDS)
+    assert all("buyer@example.com" in str(c) and "Quantity: 1" in str(c) for c in alerts)
+    assert any("Your order is processing." in str(c) for c in wallet.bot.send_message.await_args_list)
+    button = f"business_invite_sent:{order['id']}"
+    tap(user, button)
+    assert database.load_state()["all_orders"][0]["status"] == "Processing"
+    tap(admin, button)
+    tap(admin, button)
+    assert database.load_state()["all_orders"][0]["status"] == "Invite Sent"
+    assert sum("Please check your inbox." in str(c) for c in wallet.bot.send_message.await_args_list) == 1
