@@ -164,3 +164,24 @@ def test_stock_display_initialization_only_sets_exact_mapping(monkeypatch):
     target["stock_display"] = "api"
     assert not bot.initialize_api_stock_display_override()
     assert target["stock_display"] == "api"
+
+
+def test_migrate_paused_business_mapping_preserves_history_and_scope(monkeypatch):
+    target = bot.SELLER_ONE_BUSINESS_SLOT_ID
+    old = {"api_product_id": "73", "provider_id": "default", "enabled": True, "selling_price": 4,
+           "custom_name": "Slot ChatGPT Business 1 Month", "buyer_input": "email"}
+    unrelated = {"api_product_id": "73", "provider_id": "seller_2", "enabled": True}
+    orders = [{"id": 3334, "api_product_id": "73"}]
+    monkeypatch.setattr(bot, "api_product_mappings", {"73": old, "seller_2:73": unrelated})
+    monkeypatch.setattr(bot, "shop_order", [bot.api_product_shop_order_item("73")])
+    monkeypatch.setattr(bot, "all_orders", orders)
+    monkeypatch.setenv("SELLER_ONE_BUSINESS_ACTIVATION_PAUSED", "1")
+    assert bot.migrate_paused_seller_one_business_mapping()
+    assert not bot.migrate_paused_seller_one_business_mapping()
+    assert "73" not in bot.api_product_mappings
+    new = bot.api_product_mappings[target]
+    assert new["api_product_id"] == target and new["selling_price"] == 4 and new["buyer_input"] == "email"
+    assert new["last_stock"] == 0 and not bot.is_api_shop_mapping_visible(new)
+    assert bot.shop_order == [bot.api_product_shop_order_item(target)]
+    assert bot.api_product_mappings["seller_2:73"] is unrelated
+    assert orders[0]["api_product_id"] == "73"

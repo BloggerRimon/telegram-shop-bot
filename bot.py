@@ -12276,8 +12276,35 @@ def render_shop_menu_text(user_id: int = None, context: dict = None, result_coun
     return f"{flash_banner}\n\n{base}" if flash_banner else base
 
 
+SELLER_ONE_BUSINESS_SLOT_ID = "w1_6b0ea7edd2a88a90e4919d5d"
+
+
 def is_seller_one_business_activation(mapping: dict) -> bool:
-    return mapping_provider_id(mapping) == "default" and str(mapping.get("api_product_id")) == "73"
+    return (mapping_provider_id(mapping) == "default"
+            and str(mapping.get("api_product_id")) in {"73", SELLER_ONE_BUSINESS_SLOT_ID})
+
+
+def migrate_paused_seller_one_business_mapping() -> bool:
+    if os.getenv("SELLER_ONE_BUSINESS_ACTIVATION_PAUSED") != "1":
+        return False
+    with shop_order_lock:
+        old = api_product_mappings.get("73")
+        if (not old or mapping_provider_id(old) != "default" or str(old.get("api_product_id")) != "73"
+                or SELLER_ONE_BUSINESS_SLOT_ID in api_product_mappings):
+            return False
+        # The replacement is a distinct supplier product. Keep merchant fields and
+        # initialize supplier fields from the verified replacement catalog/checkout.
+        new = dict(old, api_product_id=SELLER_ONE_BUSINESS_SLOT_ID, enabled=False,
+                   name="ChatGPT Business Slot (Chinh Chu) 1 Month - (1-Day Warranty)",
+                   api_cost=2.5193798449612403, last_stock=0,
+                   requires_customer_email=True, is_slot_product=True)
+        old_item = api_product_shop_order_item("73", "default")
+        new_item = api_product_shop_order_item(SELLER_ONE_BUSINESS_SLOT_ID, "default")
+        shop_order[:] = [new_item if canonical_shop_order_item(item) == old_item else item for item in shop_order]
+        del api_product_mappings["73"]
+        api_product_mappings[SELLER_ONE_BUSINESS_SLOT_ID] = new
+        sync_api_product_shop_order(new)
+        return True
 
 
 def is_api_shop_mapping_visible(mapping: dict) -> bool:
@@ -17243,6 +17270,8 @@ async def post_init(application):
             await process_cryptomus_admin_alerts()
             await asyncio.sleep(2)
         print("Production cutover hold released")
+    if migrate_paused_seller_one_business_mapping():
+        save_bot_state_strict()
     if initialize_api_stock_display_override():
         save_bot_state_strict()
     await application.bot.set_my_commands([
