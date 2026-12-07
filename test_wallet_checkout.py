@@ -1,5 +1,6 @@
 """Wallet regression tests against disposable PostgreSQL."""
 import asyncio
+from copy import deepcopy
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -418,3 +419,75 @@ def test_admin_business_invite_checkout_and_notification_once(wallet, monkeypatc
     tap(admin, button)
     assert database.load_state()["all_orders"][0]["status"] == "Invite Sent"
     assert sum("Please check your inbox." in str(c) for c in wallet.bot.send_message.await_args_list) == 1
+
+
+def test_warzone_timeout_then_restart_recovers_same_saved_item(wallet, monkeypatch):
+    from telegram.error import TimedOut
+
+    mapping = {"api_product_id": "S_15", "provider_id": "seller_2", "name": "Fixture",
+               "selling_price": 3.60, "last_stock": 5}
+    monkeypatch.setattr(bot, "find_api_shop_mapping", lambda _: mapping)
+    monkeypatch.setattr(bot, "get_seller_api_provider", lambda _: {"enabled": True, "configured": True})
+    monkeypatch.setattr(bot, "validate_api_shop_purchase", lambda *args: None)
+    monkeypatch.setattr(bot, "notify_admin_api_purchase_failure", AsyncMock())
+    monkeypatch.setattr(bot, "ensure_user", Mock())
+    supplier = Mock(return_value={"accounts": ["fixture|<saved>"], "order_code": "ORD-FIXTURE"})
+
+    async def telegram_send(*args, **kwargs):
+        if "fixture|&lt;saved&gt;" in kwargs.get("text", ""):
+            saved_order, = database.load_state()["all_orders"]
+            assert saved_order["seller_order_code"] == "ORD-FIXTURE"
+            assert saved_order["delivered_items"] == ["fixture|<saved>"]
+            raise TimedOut()
+        return SimpleNamespace(message_id=10)
+
+    monkeypatch.setattr(bot, "purchase_buyer_api_product", supplier)
+    wallet.bot.send_message.side_effect = telegram_send
+    args = (wallet, 23, "test-token", 1)
+    assert not asyncio.run(bot.process_api_shop_purchase(*args, request_key="timeout-1"))
+    saved = database.load_state()
+    order, = saved["all_orders"]
+    assert order["status"] == "Paid - Delivery Needs Review"
+    assert "telegram_delivery_message_ids" not in order
+    assert len(saved["all_transactions"]) == 1
+    # Rehydrate the separate buyer/order lists as a new process would.
+    monkeypatch.setattr(bot, "all_orders", deepcopy(saved["all_orders"]))
+    monkeypatch.setattr(bot, "user_orders", {23: deepcopy(saved["user_orders"]["23"])})
+    assert "fixture|" not in bot.render_user_order_details(23, order["id"])
+    button = bot.user_order_details_keyboard(0, 23, order).inline_keyboard[0][0].callback_data
+
+    def tap(buyer, chat_type):
+        q = SimpleNamespace(data=button, from_user=SimpleNamespace(id=buyer), answer=AsyncMock(),
+                            message=SimpleNamespace(chat=SimpleNamespace(id=buyer, type=chat_type)),
+                            edit_message_text=AsyncMock())
+        asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=q), wallet))
+        return q
+
+    tap(24, "private").edit_message_text.assert_not_called()
+    tap(23, "group").edit_message_text.assert_not_called()
+    rendered = tap(23, "private")
+    assert "fixture|&lt;saved&gt;" in rendered.edit_message_text.await_args.kwargs["text"]
+    viewed = database.load_state()["all_orders"][0]["account_details_viewed_at"]
+    tap(23, "private")
+    assert database.load_state()["all_orders"][0]["account_details_viewed_at"] == viewed
+    assert not asyncio.run(bot.process_api_shop_purchase(*args, request_key="timeout-1"))
+    supplier.assert_called_once()
+    assert sum("fixture|" in c.kwargs.get("text", "") for c in wallet.bot.send_message.await_args_list) == 1
+    assert len(database.load_state()["all_transactions"]) == 1
+    assert bot.wallet_balance_usd(23) == Decimal("0.00")
+
+
+def test_warzone_rate_limit_honors_retry_after_and_keeps_message_id(monkeypatch, capsys):
+    from telegram.error import RetryAfter
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(bot.asyncio, "sleep", sleep)
+    send = AsyncMock(side_effect=[RetryAfter(6), SimpleNamespace(message_id=42)])
+    order = {"id": 3344, "user_id": 23}
+    asyncio.run(bot.send_warzone_delivery(SimpleNamespace(send_message=send), order, ["private credential"]))
+    sleep.assert_awaited_once_with(6)
+    assert send.await_count == 2
+    assert order["telegram_delivery_message_ids"] == [42]
+    logs = capsys.readouterr().out
+    assert "3344" in logs and "attempt=1" in logs and "RetryAfter" in logs
+    assert "private credential" not in logs

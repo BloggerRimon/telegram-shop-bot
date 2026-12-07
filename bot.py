@@ -10840,6 +10840,59 @@ def user_orders_keyboard(user_id: int, page: int = 0) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def is_warzone_delivery_order(order):
+    return isinstance(order, dict) and order.get("provider_id") == "seller_2" and order.get("product_type") == "api"
+
+
+def warzone_saved_delivery(order):
+    if (not is_warzone_delivery_order(order)
+            or order.get("status") not in {"Completed", "Paid - Delivery Needs Review", "Paid - Awaiting Delivery", "pending_support"}
+            or order.get("refund_transaction_reference")
+            or (safe_decimal(order.get("refunded_amount")) or Decimal("0")) > 0
+            or (isinstance(order.get("admin_resolution"), dict) and order["admin_resolution"].get("kind") == "refund")):
+        return []
+    items = order.get("delivered_items")
+    return [item for item in items if isinstance(item, str) and item.strip()] if isinstance(items, list) else []
+
+
+async def view_warzone_account_details(query, user_id, order_id, index):
+    chat = getattr(query.message, "chat", None)
+    if (getattr(chat, "type", None) != "private" or getattr(chat, "id", None) != user_id):
+        return
+    order = find_order_by_id(order_id)
+    if not order or order.get("user_id") != user_id:
+        return
+    pages = [item[i:i + 500] for item in warzone_saved_delivery(order) for i in range(0, len(item), 500)]
+    if not 0 <= index < len(pages):
+        return
+    nav = [InlineKeyboardButton(label, callback_data=f"warzone_view:{order_id}:{page}")
+           for label, page in (("⬅️ Previous", index - 1), ("Next ➡️", index + 1)) if 0 <= page < len(pages)]
+    rows = [nav] if nav else []
+    rows.append([InlineKeyboardButton("⬅️ Back to Order", callback_data=f"user_order_view_{order_id}_0")])
+    try:
+        await query.edit_message_text(
+            text=f"🔐 <b>Account details · Order #{order_id}</b>\n\n<pre>{escape_html(pages[index])}</pre>",
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows),
+        )
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            print(f"Warzone order={order_id} account view failed error={type(exc).__name__}")
+            return
+    except TelegramError as exc:
+        print(f"Warzone order={order_id} account view failed error={type(exc).__name__}")
+        return
+    with topup_credit_lock:
+        if not order.get("account_details_viewed_at"):
+            order["account_details_viewed_at"] = now_dt()
+            _sync_manual_order_to_user(order)
+            try:
+                save_bot_state_strict()
+            except Exception as exc:
+                order.pop("account_details_viewed_at", None)
+                _sync_manual_order_to_user(order)
+                print(f"Warzone order={order_id} account view audit failed error={type(exc).__name__}")
+
+
 def render_user_order_details(user_id: int, order_id) -> str:
     order = find_user_order_by_id(user_id, order_id)
     if not order:
@@ -10863,7 +10916,7 @@ def render_user_order_details(user_id: int, order_id) -> str:
     delivered_lines = []
     held_for_delivery = (order.get("delivery_review_required")
                          or order.get("status") == "Paid - Awaiting Delivery")
-    if isinstance(delivered_items, list) and not held_for_delivery:
+    if isinstance(delivered_items, list) and not held_for_delivery and not is_warzone_delivery_order(order):
         delivered_lines = [
             f"<code>{escape_html(item)}</code>"
             for item in delivered_items
@@ -10872,7 +10925,8 @@ def render_user_order_details(user_id: int, order_id) -> str:
     delivered_section = (
         f"🔐 <b>{t(user_id, 'account_details')}:</b>\n" + "\n".join(delivered_lines)
         if delivered_lines
-        else f"🔐 <b>{t(user_id, 'account_details')}:</b> N/A"
+        else "🔐 Use View Account Details to open your saved item."
+        if warzone_saved_delivery(order) else f"🔐 <b>{t(user_id, 'account_details')}:</b> N/A"
     )
     refund_section = ""
     if order.get("refund_transaction_reference"):
@@ -10917,7 +10971,10 @@ def user_order_details_keyboard(page: int = 0, user_id: int = None, order: dict 
         )
         separator = "&" if "?" in SUPPORT_URL else "?"
         support_url = f"{SUPPORT_URL}{separator}text={quote(support_message)}"
-    return InlineKeyboardMarkup([
+    recovery = [[InlineKeyboardButton("View Account Details", callback_data=f"warzone_view:{order['id']}:0")]] if (
+        warzone_saved_delivery(order) and order.get("user_id") == user_id
+    ) else []
+    return InlineKeyboardMarkup(recovery + [
         [InlineKeyboardButton(f"💬 {t(user_id, 'contact_support')}", url=support_url)],
         [InlineKeyboardButton(f"⬅️ {t(user_id, 'back_to_orders')}", callback_data=f"user_orders_page_{page}")],
         [InlineKeyboardButton(f"🏠 {t(user_id, 'back_to_menu')}", callback_data="user_back_to_dashboard")],
@@ -13236,20 +13293,52 @@ async def open_local_storefront_product(query, user_id: int, product_id: str):
 
 
 
-async def send_html_lines(bot, chat_id: int, lines: list, max_len: int = 3800):
+def split_delivery_lines(lines, max_len=3800):
     """Send long HTML-safe messages without breaking Telegram's 4096 character limit."""
     chunk = []
     chunk_len = 0
     for line in lines:
         add_len = len(line) + 1
         if chunk and chunk_len + add_len > max_len:
-            await bot.send_message(chat_id=chat_id, text="\n".join(chunk), parse_mode="HTML", disable_web_page_preview=True)
+            yield "\n".join(chunk)
             chunk = []
             chunk_len = 0
         chunk.append(line)
         chunk_len += add_len
     if chunk:
-        await bot.send_message(chat_id=chat_id, text="\n".join(chunk), parse_mode="HTML", disable_web_page_preview=True)
+        yield "\n".join(chunk)
+
+
+async def send_html_lines(bot, chat_id: int, lines: list, max_len: int = 3800):
+    for chunk in split_delivery_lines(lines, max_len):
+        await bot.send_message(chat_id=chat_id, text=chunk, parse_mode="HTML", disable_web_page_preview=True)
+
+
+async def send_warzone_delivery(bot, order, lines):
+    order_id = order["id"]
+    for part, chunk in enumerate(split_delivery_lines(lines), 1):
+        for attempt in (1, 2):
+            try:
+                message = await bot.send_message(
+                    chat_id=order["user_id"], text=chunk, parse_mode="HTML", disable_web_page_preview=True,
+                )
+            except TelegramError as exc:
+                print(f"Warzone order={order_id} delivery part={part} attempt={attempt} error={type(exc).__name__}")
+                if attempt == 2:
+                    raise
+                if isinstance(exc, RetryAfter):
+                    delay = exc.retry_after
+                    delay = delay.total_seconds() if isinstance(delay, timedelta) else float(delay)
+                    if not 0 <= delay <= 30:
+                        raise
+                    await asyncio.sleep(delay)
+                elif isinstance(exc, NetworkError) and isinstance(exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    await asyncio.sleep(1)
+                else:
+                    raise
+            else:
+                order.setdefault("telegram_delivery_message_ids", []).append(message.message_id)
+                break
 
 
 def api_purchase_failure_category(error) -> str:
@@ -13904,9 +13993,13 @@ async def process_api_shop_purchase(
         for item in delivered_items:
             lines.append(f"<code>{escape_html(item)}</code>")
         try:
-            await send_html_lines(context.bot, user_id, lines)
+            if is_warzone_delivery_order(order):
+                await send_warzone_delivery(context.bot, order, lines)
+            else:
+                await send_html_lines(context.bot, user_id, lines)
         except Exception:
             order.update(status="Paid - Delivery Needs Review", delivery_review_required=True, updated_at=now_dt())
+            _sync_manual_order_to_user(order)
             try:
                 save_bot_state_strict()
             except Exception as persist_error:
@@ -13915,9 +14008,21 @@ async def process_api_shop_purchase(
                 context.bot, user_id, order, mapping, quantity, unit_price, total,
                 BuyerAPIError("Telegram delivery outcome unknown", "delivery_unconfirmed"),
             )
-            await notify_customer_delivery_failed(context.bot, user_id, order["id"])
+            if is_warzone_delivery_order(order):
+                try:
+                    await context.bot.send_message(
+                        user_id, f"Your item for order #{order['id']} is saved. Open Order Details, then View Account Details.",
+                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                            "Order Details", callback_data=f"user_order_view_{order['id']}_0",
+                        )]]),
+                    )
+                except TelegramError as exc:
+                    print(f"Warzone order={order['id']} recovery notice failed error={type(exc).__name__}")
+            else:
+                await notify_customer_delivery_failed(context.bot, user_id, order["id"])
             return False
         order.update(status="Completed", telegram_delivery_confirmed_at=now_dt(), updated_at=now_dt())
+        _sync_manual_order_to_user(order)
         try:
             save_bot_state_strict()
         except Exception as exc:
@@ -22356,6 +22461,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             requested_page = 0
         text, page, _ = render_user_orders_page(user_id, requested_page)
         await edit_user_orders_message(query, text, user_orders_keyboard(user_id, page))
+        return
+
+    if data.startswith("warzone_view:"):
+        match = re.fullmatch(r"warzone_view:([0-9]{1,16}):([0-9]{1,8})", data)
+        if match:
+            await view_warzone_account_details(query, user_id, *(int(part) for part in match.groups()))
         return
 
     if data.startswith("user_order_view_"):
