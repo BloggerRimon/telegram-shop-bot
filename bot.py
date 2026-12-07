@@ -12276,12 +12276,18 @@ def render_shop_menu_text(user_id: int = None, context: dict = None, result_coun
     return f"{flash_banner}\n\n{base}" if flash_banner else base
 
 
+def is_seller_one_business_activation(mapping: dict) -> bool:
+    return mapping_provider_id(mapping) == "default" and str(mapping.get("api_product_id")) == "73"
+
+
 def is_api_shop_mapping_visible(mapping: dict) -> bool:
     if (
         not isinstance(mapping, dict)
         or _buyer_api_bool_value(mapping.get("seller_missing"))
         or not _buyer_api_bool_value(mapping.get("enabled"))
     ):
+        return False
+    if os.getenv("SELLER_ONE_BUSINESS_ACTIVATION_PAUSED") == "1" and is_seller_one_business_activation(mapping):
         return False
     api_product_id = str(mapping.get("api_product_id") or "").strip()
     category_id = str(mapping.get("category_id") or "").strip()
