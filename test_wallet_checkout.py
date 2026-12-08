@@ -491,3 +491,57 @@ def test_warzone_rate_limit_honors_retry_after_and_keeps_message_id(monkeypatch,
     logs = capsys.readouterr().out
     assert "3344" in logs and "attempt=1" in logs and "RetryAfter" in logs
     assert "private credential" not in logs
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "rejected", "timeout"])
+def test_business77_api_checkout_is_durable_and_never_repeats(wallet, monkeypatch, outcome):
+    import requests
+
+    uid = 23
+    email = "workspace@example.com"
+    target = bot.SELLER_ONE_BUSINESS_SLOT_ID
+    mapping = {"api_product_id": target, "provider_id": "default", "name": "ChatGPT Business",
+               "selling_price": 4, "enabled": True, "last_stock": 0, "requires_customer_email": True,
+               "category_id": bot.DEFAULT_CATEGORY_ID, "business_invite_capacity": "unlimited"}
+    monkeypatch.setenv("SELLER_ONE_BUSINESS_API_ENABLED", "1")
+    monkeypatch.setattr(bot, "api_product_mappings", {target: mapping})
+    monkeypatch.setattr(bot, "user_wallet", {uid: 10.0})
+    monkeypatch.setattr(bot, "notify_admin_api_purchase_failure", AsyncMock())
+    provider = {"type": "telegram_buyer", "api_key": "mock-key"}
+    monkeypatch.setattr(bot, "_validate_buyer_api_config", lambda _: provider)
+    monkeypatch.setattr(bot, "buyer_api_endpoint", lambda *args: "https://supplier.invalid/purchase")
+
+    def upstream(url, *, json, **options):
+        assert json["product_id"] == "77" and json["customer_email"] == email and json["quantity"] == 1
+        assert options["allow_redirects"] is False
+        saved = database.load_state()
+        assert len(saved["all_transactions"]) == 1
+        assert saved["all_orders"][0]["status"] == "pending_support"
+        assert saved["all_orders"][0]["supplier_product_id"] == "77"
+        if outcome == "timeout":
+            raise requests.ReadTimeout()
+        data = ({"success": True, "orderCode": "API_ORDER_TEST", "status": "pending_approval"}
+                if outcome == "accepted" else {"success": False, "message": "product unavailable"})
+        return Mock(status_code=200, ok=True, json=lambda: data)
+
+    post = Mock(side_effect=upstream)
+    monkeypatch.setattr(bot.requests, "post", post)
+    state = {"qty": 1, "customer_emails": [email], "business_invite_total": "4.00", "nonce": "one"}
+    asyncio.run(bot.confirm_admin_business_invite(wallet, uid, mapping, state))
+    saved = database.load_state()
+    monkeypatch.setattr(bot, "all_orders", deepcopy(saved["all_orders"]))
+    monkeypatch.setattr(bot, "all_transactions", deepcopy(saved["all_transactions"]))
+    monkeypatch.setattr(bot, "user_transactions", {uid: deepcopy(saved["user_transactions"][str(uid)])})
+    asyncio.run(bot.confirm_admin_business_invite(wallet, uid, mapping, state))
+    post.assert_called_once()
+    assert bot.wallet_balance_usd(uid) == Decimal("6.00")
+    order, = saved["all_orders"]
+    if outcome == "accepted":
+        assert order["status"] == "Processing" and order["seller_order_code"] == "API_ORDER_TEST"
+        expected = ("✅ Order confirmed!\nWe aim to send your ChatGPT Business workspace invite to "
+                    f"{email} within 1–3 hours. Please check your inbox and spam folder.")
+        assert sum(c.args == (uid, expected) for c in wallet.bot.send_message.await_args_list) == 1
+    else:
+        assert order["status"] == "pending_support" and order["delivery_review_required"]
+        assert not order.get("seller_order_code")
+        bot.notify_admin_api_purchase_failure.assert_awaited_once()

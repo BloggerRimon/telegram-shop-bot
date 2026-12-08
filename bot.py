@@ -2438,6 +2438,8 @@ def purchase_buyer_api_product(
     if provider_type == "jero_reseller":
         # Jero orders must go through the durable order flow (jero_reserve_order).
         raise BuyerAPIError("Jero purchases use the durable supplier order flow.", "config")
+    business_activation = (provider_type == "telegram_buyer" and provider_id == "default"
+                           and str(api_product_id) == SELLER_ONE_BUSINESS_API_ID and bool(customer_email))
     headers = None
     if provider_type == "warzone_v1":
         # A read-only request must succeed before creating a chargeable order.
@@ -2471,6 +2473,7 @@ def purchase_buyer_api_product(
             json=payload,
             headers=headers,
             timeout=(8, 60) if provider_type == "warzone_v1" else 30,
+            **({"allow_redirects": False} if business_activation else {}),
         )
     except requests.ConnectTimeout as exc:
         print(f"Seller purchase [{provider_id}]: connect_timeout (not sent)")
@@ -2525,6 +2528,14 @@ def purchase_buyer_api_product(
     elif success is not True:
         category, order_code = _buyer_api_purchase_failure_metadata(response_payload)
         raise BuyerAPIError("Purchase service did not complete the order.", category, order_code)
+
+    if business_activation:
+        order_code = response_payload.get("orderCode")
+        if not isinstance(order_code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", order_code):
+            order_code = ""
+        if not 200 <= response.status_code < 300 or status_text != "pending_approval" or not order_code:
+            raise BuyerAPIError("Business purchase acceptance could not be verified.", "unknown", order_code)
+        return {"order_code": order_code, "activation_status": "pending_approval"}
 
     if provider_type == "warzone_v1":
         delivered_items = _normalize_warzone_delivery_items(response_payload)
@@ -12343,6 +12354,11 @@ def render_shop_menu_text(user_id: int = None, context: dict = None, result_coun
 
 
 SELLER_ONE_BUSINESS_SLOT_ID = "w1_6b0ea7edd2a88a90e4919d5d"
+SELLER_ONE_BUSINESS_API_ID = "77"
+
+
+def business_invite_uses_seller_api(mapping):
+    return is_admin_business_invite(mapping) and os.getenv("SELLER_ONE_BUSINESS_API_ENABLED") == "1"
 
 
 def is_admin_business_invite(mapping: dict) -> bool:
@@ -13505,7 +13521,7 @@ async def notify_admin_api_purchase_success(
             print(f"Mapped purchase success alert failed for admin_id={admin_id}: {type(exc).__name__}")
 
 
-def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key, *, invite_email=None):
+def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key, *, invite_email=None, supplier_product_id=None):
     with topup_credit_lock:
         balance = wallet_balance_usd(user_id)
         amount = wallet_usd(total)
@@ -13525,6 +13541,10 @@ def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total
             order.pop("failure_category", None)
             tx.update(status="Completed")
             tx["meta"]["fulfillment_status"] = "processing"
+            if supplier_product_id is not None:
+                order.update(status="pending_support", delivery_review_required=True,
+                             supplier_product_id=supplier_product_id, failure_category="supplier_outcome_unknown")
+                tx["meta"]["fulfillment_status"] = "pending_support"
         user_wallet[user_id] = float(balance - amount)
         saved = False
         try:
@@ -13545,14 +13565,39 @@ async def confirm_admin_business_invite(context, user_id, mapping, state):
             or Decimal(state.get("business_invite_total", "0")) != price):
         await context.bot.send_message(user_id, "Please reopen the product to confirm your email and total.")
         return
+    supplier_id = SELLER_ONE_BUSINESS_API_ID if business_invite_uses_seller_api(mapping) else None
     reservation = reserve_mapped_wallet_purchase(
         user_id, mapping, 1, float(price), float(price),
         f"business-invite:{user_id}:{state['nonce']}", invite_email=emails[0],
+        supplier_product_id=supplier_id,
     )
     if reservation is None:
         await context.bot.send_message(user_id, "This order could not be placed. Check your wallet and try again.")
         return
-    order, _ = reservation
+    order, tx = reservation
+    if supplier_id:
+        try:
+            fulfilled = await asyncio.to_thread(purchase_buyer_api_product, supplier_id, 1, emails[0], "default")
+        except BuyerAPIError as exc:
+            await handle_api_purchase_failure(
+                context, user_id, mapping, 1, float(price), float(price), exc, reservation, emails,
+            )
+            return
+        except Exception:
+            await handle_api_purchase_failure(
+                context, user_id, mapping, 1, float(price), float(price),
+                BuyerAPIError("Business purchase outcome unknown.", "unknown"), reservation, emails,
+            )
+            return
+        order_ref = fulfilled["order_code"]
+        order.update(status="Processing", seller_order_code=order_ref, payment_reference=order_ref,
+                     seller_activation_status=fulfilled["activation_status"], updated_at=now_dt())
+        order.pop("failure_category", None)
+        order.pop("delivery_review_required", None)
+        tx["meta"]["fulfillment_status"] = "processing"
+        _sync_manual_order_to_user(order)
+        save_bot_state_strict()
+
     notice = (f"ChatGPT Business invite · Order #{order['id']}\n"
               f"Buyer: {format_user_link(user_id)} (<code>{user_id}</code>)\n"
               f"Activation email: <code>{escape_html(emails[0])}</code>\nQuantity: 1")
@@ -13563,9 +13608,15 @@ async def confirm_admin_business_invite(context, user_id, mapping, state):
             ]))
         except TelegramError as exc:
             print(f"Business invite admin alert failed: {type(exc).__name__}")
-    await context.bot.send_message(
-        user_id, "Your order is processing. We’ll notify you when your invite is sent."
-    )
+    if supplier_id:
+        await context.bot.send_message(
+            user_id, f"✅ Order confirmed!\nWe aim to send your ChatGPT Business workspace invite to {emails[0]} "
+                     "within 1–3 hours. Please check your inbox and spam folder."
+        )
+    else:
+        await context.bot.send_message(
+            user_id, "Your order is processing. We’ll notify you when your invite is sent."
+        )
 
 
 def mark_business_invite_sent(order_id):
