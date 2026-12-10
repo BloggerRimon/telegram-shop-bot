@@ -122,7 +122,8 @@ def _credit_and_reserve(bot, inv):
             uid, amount, "Trust Wallet", "onchain_manual" if inv.get("manual_actor") else "onchain_verified", payment_id=ref,
             network=inv["network"],
             transaction_meta={"onchain_invoice_id": inv["id"], "onchain_transfer_uid": inv["transfer_uid"],
-                              "blockchain_txid": txid, "manual_approval_by": inv.get("manual_actor")})
+                              "blockchain_txid": txid, "manual_approval_by": inv.get("manual_actor"),
+                              "referral_verified_deposit": not inv.get("manual_actor") and meta.get("kind") != "order"})
         credit = result["record"]
         # One blockchain transaction can contain several independently payable
         # outputs/logs. The invoice/outbox identifies a payment; the bare TXID
@@ -167,7 +168,8 @@ def _credit_and_reserve(bot, inv):
                                          delivered_items=delivered)
             order["purchase_reference"] = ref
             bot.add_transaction_record(uid, "Order Payment", float(amount), "Completed",
-                                       {"provider": "Trust Wallet", "payment_id": ref, "product_id": pid, "qty": qty})
+                                       {"provider": "Trust Wallet", "payment_id": ref, "product_id": pid, "qty": qty,
+                                        "referral_wallet_debit": True})
             outcome = {"kind": "order", "user_id": uid, "order_id": order["id"]}
         credit["onchain_order"] = outcome
         bot.save_bot_state_strict()

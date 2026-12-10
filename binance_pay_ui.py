@@ -230,6 +230,8 @@ def credit_if_active(shop, intent, *, reviewer=None, observed_note=None):
         tx = shop.add_transaction_record(user_id, "Deposit", float(amount), "Completed", {
             "provider": "Binance Pay", "order_id": intent["order_id"],
             "payment_id": intent["transaction_id"], "received_usdt": str(amount),
+            "referral_verified_deposit": bool(reviewer is None and intent["status"] == "ownership_verified"
+                                              and (intent["payment_final"] or store.signed_history_credit_enabled())),
         })
         def build_notifications(credited_at):
             notices = [(user_id, success_notice(intent, before, after))]
@@ -250,6 +252,8 @@ def credit_if_active(shop, intent, *, reviewer=None, observed_note=None):
                 else:
                     shop.user_wallet[user_id] = original
                 shop.discard_wallet_records(user_id, tx)
+        if committed and hasattr(shop, "referral_sync_needed"):
+            shop.referral_sync_needed.set()
         return (before, after) if committed else None
 
 

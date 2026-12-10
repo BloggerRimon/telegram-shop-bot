@@ -1,5 +1,6 @@
 import os
 import customer_admin
+import referral_program
 import sys
 import asyncio
 import hashlib
@@ -585,6 +586,8 @@ PROMO_CODES = {
 # IN-MEMORY STORAGE
 # =========================
 user_wallet = {}
+referral_records = {}
+referral_sync_needed = threading.Event()
 user_orders = {}
 user_transactions = {}
 used_promo_codes = {}
@@ -668,6 +671,7 @@ def build_state_snapshot():
 
     state = {
         "user_wallet": user_wallet,
+        "referral_records": referral_records,
         "user_orders": user_orders,
         "user_transactions": user_transactions,
         "used_promo_codes": used_promo_codes,
@@ -737,6 +741,9 @@ def apply_loaded_state(data: dict):
     global CRYPTOMUS_PAYMENTS, CRYPTOMUS_PROCESSED
 
     data = _restore_datetime(data or {})
+    referral_records.clear()
+    referral_records.update(data.get("referral_records") or {})
+    referral_sync_needed.set()
 
     loaded_products = data.get("PRODUCTS")
     if loaded_products:
@@ -997,6 +1004,7 @@ def _save_bot_state_now_unlocked():
             # user_profiles is already inside this state, so we do NOT upsert every user
             # into the users table on every click. That loop was the main speed problem.
             db.save_state(_json_safe(state))
+            referral_sync_needed.set()
             return
 
         tmp_file = BOT_STATE_FILE + ".tmp"
@@ -1049,6 +1057,7 @@ def save_bot_state_strict():
             if db is None:
                 raise RuntimeError("DATABASE_URL is set but database.py could not be imported")
             db.save_state(_json_safe(state))
+            referral_sync_needed.set()
             return
         tmp_file = BOT_STATE_FILE + ".phase14.tmp"
         with open(tmp_file, "w", encoding="utf-8") as file_obj:
@@ -2061,7 +2070,10 @@ def wallet_request_key(source):
 
 def commit_wallet_request(request_key):
     if USE_DATABASE:
-        return db.save_wallet_operation(request_key, _json_safe(build_state_snapshot()))
+        committed = db.save_wallet_operation(request_key, _json_safe(build_state_snapshot()))
+        if committed:
+            referral_sync_needed.set()
+        return committed
     save_bot_state_strict()
     return True
 
@@ -9562,6 +9574,7 @@ def admin_promo_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("📋 View Promos", callback_data="promo_view")],
         [InlineKeyboardButton("🔁 Enable / Disable", callback_data="promo_toggle_menu")],
         [InlineKeyboardButton("🗑 Delete Promo", callback_data="promo_delete_menu")],
+        [InlineKeyboardButton("👥 Referral Program", callback_data="refprog:home")],
         [InlineKeyboardButton("⬅️ Close", callback_data="promo_close")],
     ]
     return styled_admin_keyboard(rows)
@@ -11019,14 +11032,7 @@ def render_transactions_text(user_id: int) -> str:
 
 
 def render_refer_text(user_id: int) -> str:
-    ref_link = f"https://t.me/{BOT_USERNAME}?start={user_id}"
-    return (
-        f"👥 <b>{t(user_id, 'refer_title').upper()}</b>\n\n"
-        f"{t(user_id, 'invite_friends')}\n\n"
-        f"🔗 <b>{t(user_id, 'your_link')}:</b>\n{ref_link}\n\n"
-        f"📊 <b>{t(user_id, 'total_invited')}:</b> 0\n"
-        f"💵 <b>{t(user_id, 'rewards_earned')}:</b> $0"
-    )
+    return referral_program.customer_panel(sys.modules[__name__], user_id)
 
 
 def render_support_text(user_id: int = None) -> str:
@@ -15628,7 +15634,7 @@ async def finalize_verified_deposit(bot, user_id: int, amount: float, txid: str)
         record=record,
         tx_hash=txid,
         network=record.get("network", ""),
-        transaction_meta={"auto_verified": False},
+        transaction_meta={"auto_verified": False, "referral_verified_deposit": True},
         allow_pending_amount_match=True,
     )
     if not result["credited"]:
@@ -15840,6 +15846,7 @@ async def finalize_auto_deposit_record(record: dict):
             "crypto_amount": record.get("crypto_amount"),
             "auto_verified": True,
             "scan_meta": record.get("last_scan_meta", {}),
+            "referral_verified_deposit": True,
         },
         allow_pending_amount_match=True,
     )
@@ -16573,6 +16580,7 @@ async def finalize_cryptomus_record(record: dict, payload: dict = None, credited
             order_id=record.get("order_id", ""),
             tx_hash=txid,
             network=record.get("network", ""),
+            transaction_meta={"referral_verified_deposit": True},
         )
         if credit_result["credited"]:
             await alert_cryptomus_late_confirmation(record, credit_result["record"]["amount"])
@@ -17079,6 +17087,12 @@ async def finalize_nowpayments_record(record: dict, payload: dict = None, credit
             order_id=record.get("order_id", ""),
             tx_hash=txid,
             network=record.get("network", ""),
+            transaction_meta={"referral_verified_deposit": bool(
+                payload and str(payload.get("payment_id")) == payment_id
+                and str(payload.get("payment_status")).lower() == "finished"
+                and safe_decimal(payload.get("price_amount")) == safe_decimal(record.get("usd_amount"))
+                and str(payload.get("price_currency")).lower() == "usd"
+            )},
         )
         if credit_result["credited"]:
             await app_instance.bot.send_message(
@@ -17577,9 +17591,12 @@ async def post_shutdown(application):
 # =========================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    shop = sys.modules[__name__]
+    referral_program.capture(shop, update, getattr(context, "args", None))
     if not await ensure_channel_access(update, context):
         return
     ensure_user(user_id, update.effective_user)
+    referral_program.register(shop, user_id)
     enter_client_mode(user_id)
     await send_user_dashboard(update.message)
 
@@ -17953,6 +17970,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     ensure_user(user_id, update.effective_user)
     text = update.message.text.strip()
+    if private_customer_admin(update) and context.user_data.pop("referral_search_input", False):
+        term = text[:140].casefold()
+        context.user_data["referral_search_term"] = term
+        body, keyboard = referral_program.list_panel(sys.modules[__name__], term)
+        await send_inline_from_text(update, body, keyboard)
+        return
     if private_customer_admin(update) and context.user_data.pop("ops_search_input", False):
         context.user_data["ops_search_term"] = text[:180]
         body, keyboard = customer_admin_page("matches", 0, text[:180])
@@ -19475,7 +19498,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if text == "👥 Refer & Earn":
         user_state[user_id] = {"step": "main"}
-        await send_client_main_text(update, render_refer_text(user_id))
+        await send_inline_from_text(update, render_refer_text(user_id),
+                                    referral_program.customer_keyboard(sys.modules[__name__], user_id))
         return
 
     if text == "🧾 Transactions":
@@ -19572,6 +19596,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
     data = query.data
+    if isinstance(data, str) and data.startswith("refprog:"):
+        await referral_program.admin_callback(sys.modules[__name__], update, context, data.partition(":")[2])
+        return
     if isinstance(data, str) and data.startswith("ops:"):
         await handle_customer_admin(update, context, data.split(":"))
         return
@@ -19581,6 +19608,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "required_channel_check":
         if await check_required_channel_membership(context, user_id):
             ensure_user(user_id, query.from_user)
+            referral_program.register(sys.modules[__name__], user_id)
             enter_client_mode(user_id)
             await send_user_dashboard(query.message)
         else:
@@ -22862,7 +22890,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if data == "user_dashboard_refer":
             await edit_user_dashboard_panel(
-                query, render_refer_text(user_id), user_dashboard_back_keyboard(user_id)
+                query, render_refer_text(user_id), referral_program.customer_keyboard(sys.modules[__name__], user_id)
             )
             return
 
@@ -23897,6 +23925,10 @@ async def handle_callback_persistent(update: Update, context: ContextTypes.DEFAU
 # =========================
 # MAIN APP
 # =========================
+async def run_referral_reconciliation(context):
+    await referral_program.job(sys.modules[__name__], context)
+
+
 def main():
     global app_instance
     app = (
@@ -23927,6 +23959,9 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_persistent))
 
     if USE_DATABASE and app.job_queue is not None:
+        app.job_queue.run_repeating(run_referral_reconciliation, interval=2, first=2,
+                                    job_kwargs={"max_instances": 1, "coalesce": True})
+        print("Referral reconciliation scheduled", flush=True)
         app.job_queue.run_repeating(binance_pay_ui.notification_job, interval=15, first=15)
         app.job_queue.run_repeating(
             binance_pay_ui.retry_job, interval=120, first=120, data=sys.modules[__name__],
