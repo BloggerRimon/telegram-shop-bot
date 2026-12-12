@@ -1,6 +1,7 @@
 import os
 import customer_admin
 import referral_program
+import giveaway
 import sys
 import asyncio
 import hashlib
@@ -9575,6 +9576,7 @@ def admin_promo_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🔁 Enable / Disable", callback_data="promo_toggle_menu")],
         [InlineKeyboardButton("🗑 Delete Promo", callback_data="promo_delete_menu")],
         [InlineKeyboardButton("👥 Referral Program", callback_data="refprog:home")],
+        [giveaway.admin_button("🎁 Giveaway", "home")],
         [InlineKeyboardButton("⬅️ Close", callback_data="promo_close")],
     ]
     return styled_admin_keyboard(rows)
@@ -17535,6 +17537,8 @@ async def post_init(application):
             await process_cryptomus_admin_alerts()
             await asyncio.sleep(2)
         print("Production cutover hold released")
+    if USE_DATABASE and db is not None:
+        await asyncio.to_thread(giveaway.initialize, db)
     if migrate_paused_seller_one_business_mapping():
         save_bot_state_strict()
     if initialize_admin_business_invite():
@@ -17592,7 +17596,12 @@ async def post_shutdown(application):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     shop = sys.modules[__name__]
-    referral_program.capture(shop, update, getattr(context, "args", None))
+    args = getattr(context, "args", None)
+    campaign_code = giveaway.start_code(args)
+    if campaign_code:
+        await giveaway.customer_entry(shop, update, context, campaign_code)
+        return
+    referral_program.capture(shop, update, args)
     if not await ensure_channel_access(update, context):
         return
     ensure_user(user_id, update.effective_user)
@@ -17967,6 +17976,8 @@ async def handle_dashboard_emoji_message(update: Update, user_id: int) -> bool:
 # TEXT HANDLER
 # =========================
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await giveaway.admin_input(sys.modules[__name__], update, context):
+        return
     user_id = update.effective_user.id
     ensure_user(user_id, update.effective_user)
     text = update.message.text.strip()
@@ -19596,6 +19607,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
     data = query.data
+    if isinstance(data, str) and data.startswith(giveaway.ADMIN_PREFIX):
+        await giveaway.admin_callback(sys.modules[__name__], update, context, data[len(giveaway.ADMIN_PREFIX):])
+        return
+    if isinstance(data, str) and data.startswith(giveaway.ENTRY_PREFIX):
+        await query.answer()
+        await giveaway.customer_entry(sys.modules[__name__], update, context, data[len(giveaway.ENTRY_PREFIX):])
+        return
     if isinstance(data, str) and data.startswith("refprog:"):
         await referral_program.admin_callback(sys.modules[__name__], update, context, data.partition(":")[2])
         return
@@ -23756,6 +23774,8 @@ async def handle_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # TXT STOCK UPLOAD HANDLER
 # =========================
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await giveaway.admin_input(sys.modules[__name__], update, context):
+        return
     user_id = update.effective_user.id
     ensure_user(user_id, update.effective_user)
 
@@ -23959,6 +23979,10 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_persistent))
 
     if USE_DATABASE and app.job_queue is not None:
+        app.job_queue.run_repeating(
+            giveaway.run_queue, interval=5, first=5, data=db,
+            job_kwargs={"max_instances": 1, "coalesce": True},
+        )
         app.job_queue.run_repeating(run_referral_reconciliation, interval=2, first=2,
                                     job_kwargs={"max_instances": 1, "coalesce": True})
         print("Referral reconciliation scheduled", flush=True)
