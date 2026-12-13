@@ -12362,7 +12362,7 @@ def render_shop_menu_text(user_id: int = None, context: dict = None, result_coun
 
 
 SELLER_ONE_BUSINESS_SLOT_ID = "w1_6b0ea7edd2a88a90e4919d5d"
-SELLER_ONE_BUSINESS_API_ID = "77"
+SELLER_ONE_BUSINESS_API_ID = "6a9dce0478fb551b76a40871"
 
 
 def business_invite_uses_seller_api(mapping):

@@ -494,7 +494,7 @@ def test_warzone_rate_limit_honors_retry_after_and_keeps_message_id(monkeypatch,
 
 
 @pytest.mark.parametrize("outcome", ["accepted", "rejected", "timeout"])
-def test_business77_api_checkout_is_durable_and_never_repeats(wallet, monkeypatch, outcome):
+def test_business_api_checkout_is_durable_and_never_repeats(wallet, monkeypatch, outcome):
     import requests
 
     uid = 23
@@ -512,12 +512,12 @@ def test_business77_api_checkout_is_durable_and_never_repeats(wallet, monkeypatc
     monkeypatch.setattr(bot, "buyer_api_endpoint", lambda *args: "https://supplier.invalid/purchase")
 
     def upstream(url, *, json, **options):
-        assert json["product_id"] == "77" and json["customer_email"] == email and json["quantity"] == 1
+        assert json["product_id"] == "6a9dce0478fb551b76a40871" and json["customer_email"] == email and json["quantity"] == 1
         assert options["allow_redirects"] is False
         saved = database.load_state()
         assert len(saved["all_transactions"]) == 1
         assert saved["all_orders"][0]["status"] == "pending_support"
-        assert saved["all_orders"][0]["supplier_product_id"] == "77"
+        assert saved["all_orders"][0]["supplier_product_id"] == "6a9dce0478fb551b76a40871"
         if outcome == "timeout":
             raise requests.ReadTimeout()
         data = ({"success": True, "orderCode": "API_ORDER_TEST", "status": "pending_approval"}
