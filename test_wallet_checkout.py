@@ -545,3 +545,50 @@ def test_business_api_checkout_is_durable_and_never_repeats(wallet, monkeypatch,
         assert order["status"] == "pending_support" and order["delivery_review_required"]
         assert not order.get("seller_order_code")
         bot.notify_admin_api_purchase_failure.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("sku_prefix", "supplier_status", "expected_status"), [
+    ("", "completed", "Invite Sent"),
+    ("w1_", "", "Processing"),
+    ("w1_", "pending_approval", "Processing"),
+])
+def test_reimported_business_listing_records_email_invites_without_accounts(
+    wallet, monkeypatch, sku_prefix, supplier_status, expected_status,
+):
+    uid = 23
+    email = "invite@example.com"
+    supplier_id = f"{sku_prefix}{bot.SELLER_ONE_BUSINESS_API_ID}"
+    mapping = {"api_product_id": supplier_id, "provider_id": "default", "name": "ChatGPT Business Slot",
+               "selling_price": 5.5, "enabled": True, "last_stock": 3, "category_id": bot.DEFAULT_CATEGORY_ID}
+    monkeypatch.setattr(bot, "find_api_shop_mapping", lambda _: mapping)
+    monkeypatch.setattr(bot, "user_wallet", {uid: 11.0})
+    monkeypatch.setattr(bot, "get_seller_api_provider", lambda _: {"enabled": True, "configured": True})
+    monkeypatch.setattr(bot, "validate_api_shop_purchase", lambda *args: None)
+    monkeypatch.setattr(bot, "_validate_buyer_api_config", lambda _: {"type": "telegram_buyer", "api_key": "test"})
+    monkeypatch.setattr(bot, "buyer_api_endpoint", lambda *args: "https://supplier.invalid/purchase")
+    monkeypatch.setattr(bot, "seller_api_purchase_path", lambda _: "/purchase")
+    notify_failure = AsyncMock()
+    monkeypatch.setattr(bot, "notify_admin_api_purchase_failure", notify_failure)
+
+    def upstream(url, *, json, **options):
+        assert json["product_id"] == supplier_id and json["customer_email"] == email
+        assert options["allow_redirects"] is False
+        return Mock(status_code=200, ok=True, json=lambda: {
+            "success": True, "data": {"orderCode": "API_ORDER_TEST", "status": supplier_status},
+        })
+
+    post = Mock(side_effect=upstream)
+    monkeypatch.setattr(bot.requests, "post", post)
+    args = (wallet, uid, "reimported", 1, [email])
+    assert asyncio.run(bot.process_api_shop_purchase(*args, request_key="invite-1")) is True
+    assert asyncio.run(bot.process_api_shop_purchase(*args, request_key="invite-1")) is False
+    post.assert_called_once()
+    notify_failure.assert_not_awaited()
+    saved = database.load_state()
+    order, = saved["all_orders"]
+    assert order["status"] == expected_status
+    assert order["seller_order_code"] == "API_ORDER_TEST"
+    assert order["activation_emails"] == [email]
+    assert not order.get("delivery_review_required")
+    assert not order.get("delivered_items")
+    assert saved["user_wallet"][str(uid)] == 5.5

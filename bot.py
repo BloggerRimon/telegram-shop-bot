@@ -2451,8 +2451,12 @@ def purchase_buyer_api_product(
     if provider_type == "jero_reseller":
         # Jero orders must go through the durable order flow (jero_reserve_order).
         raise BuyerAPIError("Jero purchases use the durable supplier order flow.", "config")
-    business_activation = (provider_type == "telegram_buyer" and provider_id == "default"
-                           and str(api_product_id) == SELLER_ONE_BUSINESS_API_ID and bool(customer_email))
+    business_activation = (
+        provider_type == "telegram_buyer"
+        and provider_id == "default"
+        and is_seller_one_business_purchase_id(api_product_id)
+        and bool(customer_email)
+    )
     headers = None
     if provider_type == "warzone_v1":
         # A read-only request must succeed before creating a chargeable order.
@@ -2543,12 +2547,17 @@ def purchase_buyer_api_product(
         raise BuyerAPIError("Purchase service did not complete the order.", category, order_code)
 
     if business_activation:
-        order_code = response_payload.get("orderCode")
-        if not isinstance(order_code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", order_code):
+        category, order_code = _buyer_api_purchase_failure_metadata(response_payload)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", order_code):
             order_code = ""
-        if not 200 <= response.status_code < 300 or status_text != "pending_approval" or not order_code:
-            raise BuyerAPIError("Business purchase acceptance could not be verified.", "unknown", order_code)
-        return {"order_code": order_code, "activation_status": "pending_approval"}
+        if (not 200 <= response.status_code < 300 or not order_code
+                or status_text in {"failed", "failure", "error", "cancelled", "canceled", "refunded", "rejected"}):
+            raise BuyerAPIError("Business purchase acceptance could not be verified.", category, order_code)
+        invite_sent = status_text in {"completed", "invite_sent", "invited", "delivered", "fulfilled"}
+        return {
+            "order_code": order_code,
+            "activation_status": "invite_sent" if invite_sent else "pending_approval",
+        }
 
     if provider_type == "warzone_v1":
         delivered_items = _normalize_warzone_delivery_items(response_payload)
@@ -3186,6 +3195,7 @@ async def _seller_api_purchase_mapped(
 
     delivered_items = []
     upstream_order_codes = []
+    activation_statuses = []
     errors = []
     remaining_stock_values = []
     if customer_emails:
@@ -3202,6 +3212,8 @@ async def _seller_api_purchase_mapped(
                 provider_id,
             )
             delivered_items.extend(str(item) for item in result.get("accounts", []))
+            if result.get("activation_status"):
+                activation_statuses.append(result["activation_status"])
             if result.get("order_code"):
                 upstream_order_codes.append(str(result.get("order_code")))
             if result.get("remaining_stock") is not None:
@@ -3213,9 +3225,10 @@ async def _seller_api_purchase_mapped(
         except Exception:
             errors.append("upstream_unavailable")
 
-    completed = not errors and len(delivered_items) >= quantity
+    sent_invites = activation_statuses.count("invite_sent")
+    completed = not errors and len(delivered_items) + sent_invites >= quantity
     order["status"] = "completed" if completed else "processing"
-    order["delivered_count"] = len(delivered_items)
+    order["delivered_count"] = len(delivered_items) + sent_invites
     order["upstream_order_codes"] = upstream_order_codes
     if errors:
         order["failure_category"] = errors[0]
@@ -3235,6 +3248,10 @@ async def _seller_api_purchase_mapped(
     }
     if delivered_items:
         response["accounts"] = delivered_items
+    if activation_statuses and not errors:
+        response["fulfillment"] = "email_invite"
+        if completed:
+            response["message"] = "Workspace invite sent to the supplied email."
     if completed:
         return 200, response
     response["message"] = "Order received and processing"
@@ -12365,6 +12382,12 @@ SELLER_ONE_BUSINESS_SLOT_ID = "w1_6b0ea7edd2a88a90e4919d5d"
 SELLER_ONE_BUSINESS_API_ID = "6a9dce0478fb551b76a40871"
 
 
+def is_seller_one_business_purchase_id(api_product_id):
+    return str(api_product_id or "").strip() in {
+        SELLER_ONE_BUSINESS_API_ID, f"w1_{SELLER_ONE_BUSINESS_API_ID}",
+    }
+
+
 def business_invite_uses_seller_api(mapping):
     return is_admin_business_invite(mapping) and os.getenv("SELLER_ONE_BUSINESS_API_ENABLED") == "1"
 
@@ -12703,8 +12726,11 @@ def api_mapping_supplier_requires_customer_email(mapping: dict) -> bool:
 
 
 def api_mapping_requires_customer_email(mapping: dict) -> bool:
+    mapping = mapping or {}
     return (api_mapping_supplier_requires_customer_email(mapping)
-            or (mapping or {}).get("buyer_input") == "email")
+            or mapping.get("buyer_input") == "email"
+            or (mapping_provider_id(mapping) == "default"
+                and is_seller_one_business_purchase_id(mapping.get("api_product_id"))))
 
 
 def validate_api_shop_purchase(mapping: dict, quantity: int, user_id: int = None) -> str:
@@ -13598,11 +13624,14 @@ async def confirm_admin_business_invite(context, user_id, mapping, state):
             )
             return
         order_ref = fulfilled["order_code"]
-        order.update(status="Processing", seller_order_code=order_ref, payment_reference=order_ref,
-                     seller_activation_status=fulfilled["activation_status"], updated_at=now_dt())
+        activation_status = fulfilled["activation_status"]
+        invite_sent = activation_status == "invite_sent"
+        order.update(status="Invite Sent" if invite_sent else "Processing",
+                     seller_order_code=order_ref, payment_reference=order_ref,
+                     seller_activation_status=activation_status, seller_status=activation_status, updated_at=now_dt())
         order.pop("failure_category", None)
         order.pop("delivery_review_required", None)
-        tx["meta"]["fulfillment_status"] = "processing"
+        tx["meta"]["fulfillment_status"] = "completed" if invite_sent else "processing"
         _sync_manual_order_to_user(order)
         save_bot_state_strict()
 
@@ -13611,12 +13640,14 @@ async def confirm_admin_business_invite(context, user_id, mapping, state):
               f"Activation email: <code>{escape_html(emails[0])}</code>\nQuantity: 1")
     for admin_id in ADMIN_IDS:
         try:
-            await context.bot.send_message(admin_id, notice, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("Mark Invite Sent", callback_data=f"business_invite_sent:{order['id']}")],
-            ]))
+            await context.bot.send_message(admin_id, notice, parse_mode="HTML", reply_markup=order_review_keyboard(order))
         except TelegramError as exc:
             print(f"Business invite admin alert failed: {type(exc).__name__}")
-    if supplier_id:
+    if order["status"] == "Invite Sent":
+        await context.bot.send_message(
+            user_id, f"✅ Your workspace invite for order #{order['id']} was sent. Please check your inbox and spam folder."
+        )
+    elif supplier_id:
         await context.bot.send_message(
             user_id, f"✅ Order confirmed!\nWe aim to send your ChatGPT Business workspace invite to {emails[0]} "
                      "within 1–3 hours. Please check your inbox and spam folder."
@@ -13631,7 +13662,10 @@ def mark_business_invite_sent(order_id):
     with topup_credit_lock:
         order = find_order_by_id(order_id)
         if (not order or not order.get("business_invite") or order.get("status") != "Processing"
-                or order.get("provider_id") != "default" or order.get("api_product_id") != SELLER_ONE_BUSINESS_SLOT_ID):
+                or order.get("provider_id") != "default"):
+            return None
+        product_id = order.get("api_product_id")
+        if product_id != SELLER_ONE_BUSINESS_SLOT_ID and not is_seller_one_business_purchase_id(product_id):
             return None
         previous = dict(order)
         order.update(status="Invite Sent", updated_at=now_dt())
@@ -13932,9 +13966,10 @@ async def process_api_shop_purchase(
                         remaining_stock_values.append(attempt_result.get("remaining_stock"))
                     if attempt_order_code:
                         order_codes.append(attempt_order_code)
+                    activation_status = attempt_result.get("activation_status")
                     activation_results.append({
                         "email": customer_email,
-                        "status": "completed",
+                        "status": activation_status or "completed",
                         "order_code": attempt_order_code,
                         "delivered_count": len(attempt_items),
                     })
@@ -13974,6 +14009,40 @@ async def process_api_shop_purchase(
                     delivered_items,
                 )
                 return False
+            if all(item["status"] in {"invite_sent", "pending_approval"} for item in activation_results):
+                invite_sent = all(item["status"] == "invite_sent" for item in activation_results)
+                activation_status = "invite_sent" if invite_sent else "pending_approval"
+                order.update(
+                    status="Invite Sent" if invite_sent else "Processing", business_invite=True,
+                    seller_activation_status=activation_status, seller_status=activation_status,
+                    seller_order_codes=order_codes, seller_order_code=", ".join(order_codes),
+                    payment_reference=", ".join(order_codes), activation_emails=customer_emails,
+                    activation_results=activation_results, updated_at=now_dt(),
+                )
+                order.pop("failure_category", None)
+                order.pop("delivery_review_required", None)
+                tx.update(status="Completed", updated_at=now_dt())
+                tx["meta"]["fulfillment_status"] = "completed" if invite_sent else "processing"
+                _sync_manual_order_to_user(order)
+                save_bot_state_strict()
+                update_user_profile(user_id)
+                user_state[user_id] = {"step": "main"}
+                notice = (f"Your workspace invite for order #{order['id']} was sent. Check your inbox and spam folder."
+                          if invite_sent else
+                          f"Order #{order['id']} is confirmed. Your workspace invitation is being processed.")
+                try:
+                    await context.bot.send_message(user_id, notice)
+                except TelegramError as exc:
+                    print(f"Business invite customer notice failed: {type(exc).__name__}")
+                for admin_id in ADMIN_IDS:
+                    try:
+                        await context.bot.send_message(
+                            admin_id, f"Business invite order #{order['id']} · {order['status']}",
+                            reply_markup=order_review_keyboard(order),
+                        )
+                    except TelegramError as exc:
+                        print(f"Business invite admin alert failed: {type(exc).__name__}")
+                return True
             result = {
                 "accounts": delivered_items,
                 "order_code": ", ".join(order_codes),
