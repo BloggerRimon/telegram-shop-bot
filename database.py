@@ -354,6 +354,17 @@ def claim_cryptomus_delivery(payment_uuid):
         return cur.fetchone()
 
 
+def cryptomus_order_delivery_time(payment_uuid, order_id):
+    """Return the stored send time of the exact order and payment."""
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT next_attempt_at FROM cryptomus_order_deliveries
+            WHERE payment_uuid = %s AND order_id = %s AND delivery_state = 'sent'
+        """, (payment_uuid, order_id))
+        row = cur.fetchone()
+        return row[0] if row else None
+
+
 def flag_interrupted_cryptomus_deliveries():
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("""

@@ -1,5 +1,6 @@
 import os
 import customer_admin
+import order_support
 import referral_program
 import giveaway
 import sys
@@ -4562,8 +4563,11 @@ def add_order_record(
         "created_at": now_dt(),
         "updated_at": now_dt(),
     }
+    capture_order_support(order, PRODUCTS[product_id], paid=status in {"Paid - Awaiting Delivery", "Completed"})
     if delivered_items is not None:
         order["delivered_items"] = snapshot_delivered_items(delivered_items)
+    if status == "Completed" and payment_type in {"Crypto", "NOWPayments"}:
+        order["support_delivered_at"] = order_support.utc_now().isoformat()
     user_orders[user_id].append(order)
     all_orders.append(order)
     return order
@@ -4596,6 +4600,7 @@ def add_api_order_record(
         "created_at": now_dt(),
         "updated_at": now_dt(),
     }
+    capture_order_support(order, mapping, paid=True)
     if order_code:
         order["payment_reference"] = order_code
         order["seller_order_code"] = order_code
@@ -4632,12 +4637,19 @@ def add_api_pending_support_order_record(
         "created_at": now_dt(),
         "updated_at": now_dt(),
     }
+    capture_order_support(order, mapping, paid=True)
     if order_code:
         order["payment_reference"] = order_code
         order["seller_order_code"] = order_code
     user_orders[user_id].append(order)
     all_orders.append(order)
     return order
+
+
+def capture_order_support(order, product, *, paid):
+    order["support_warranty"] = order_support.warranty_snapshot(product, get_user_language(order["user_id"]))
+    if paid:
+        order["support_paid_at"] = order_support.utc_now().isoformat()
 
 
 def add_transaction_record(user_id: int, tx_type: str, amount: float, status: str, meta=None):
@@ -4761,6 +4773,7 @@ def create_paid_manual_order(
             "created_at": now_dt(),
             "updated_at": now_dt(),
         }
+        capture_order_support(order, product, paid=True)
         user_orders.setdefault(user_id, []).append(order)
         all_orders.append(order)
         user_wallet[user_id] = float(current_balance - paid_amount)
@@ -9629,6 +9642,7 @@ def admin_promo_keyboard() -> InlineKeyboardMarkup:
 
 def admin_orders_keyboard() -> InlineKeyboardMarkup:
     rows = [
+        [ops_button("🔎 Order Lookup", "order_lookup")],
         [InlineKeyboardButton("🤝 Manual Delivery Orders", callback_data="manual_fulfill_list_pending_0")],
         [InlineKeyboardButton("📋 View All Orders", callback_data="orders_view_all")],
         [InlineKeyboardButton("⏳ Pending Manual Orders", callback_data="orders_view_pending_manual")],
@@ -10394,39 +10408,6 @@ def resolve_reviewed_order(order, admin_id, kind, *, customer_id, amount=None):
         return True
 
 
-def order_review_details(order):
-    evidence = recorded_order_evidence(order)
-    resolution = order.get("admin_resolution") or {}
-    delivery = order.get("delivery_status") or ("Confirmed" if "delivery" in evidence else
-                                                 "Needs review" if order.get("delivery_review_required") else "N/A")
-    refund = evidence.get("refund") or order.get("refund_transaction_reference") or "None recorded"
-    provider = order.get("provider_id")
-    supplier = seller_api_provider_name(provider) if provider else "N/A"
-    resolution_text = ORDER_REVIEW_LABELS.get(resolution.get("kind"), "Open")
-    if resolution.get("source") == "admin_attested":
-        resolution_text = {
-            "refund": f"Closed — admin-reported manual refund ({format_money(resolution.get('amount', 0))})",
-            "delivery": "Closed — admin-reported manual delivery",
-            "resolved": "Closed by an admin",
-        }.get(resolution.get("kind"), resolution_text)
-    if resolution.get("reason"):
-        resolution_text += f" — {resolution['reason']}"
-    if resolution.get("evidence"):
-        resolution_text += f" (reference: {resolution['evidence']})"
-    return (
-        f"<b>Order #{order['id']}</b>\n"
-        f"Product: {escape_html(order.get('product') or 'N/A')}\n"
-        f"Status: {escape_html(order.get('status') or 'N/A')}\n"
-        f"Payment: {escape_html(order.get('payment_type') or 'N/A')} · {format_money(order.get('total', 0))}\n"
-        f"Supplier: {escape_html(supplier)}\n"
-        f"Supplier status: {escape_html(order.get('seller_status') or 'N/A')}\n"
-        f"Error: {escape_html(order.get('failure_category') or 'N/A')}\n"
-        f"Delivery: {escape_html(delivery)}\n"
-        f"Refund reference: {escape_html(refund)}\n"
-        f"Review: {escape_html(resolution_text)}\n{customer_admin.display_refs(order)}"
-    )
-
-
 async def start_order_review_action(query, context, order, action):
     kind = {"any": "resolved", "refund": "refund", "delivery": "delivery"}.get(action)
     if kind is None:
@@ -10472,6 +10453,190 @@ async def start_order_review_action(query, context, order, action):
     await send_inline_from_callback(query, body, keyboard)
 
 
+ADMIN_ORDER_PROMPT = (
+    "Paste a shop order ID (for example <code>#3497</code>) or an exact supplier order ID. "
+    "Use <code>supplier:123</code> for a numeric supplier ID that also exists in the shop."
+)
+SUPPORT_ORDER_PAGE_SIZE = 6
+
+
+async def support_order_data(order):
+    supplier = order_support.supplier_fulfillment(order, jero_orders)
+    if order.get("payment_type") == "Cryptomus" and order.get("provider_payment_id"):
+        try:
+            delivered = await asyncio.to_thread(db.cryptomus_order_delivery_time, order["provider_payment_id"], order["id"])
+        except Exception as exc:
+            print(f"Order lookup delivery timestamp unavailable: {type(exc).__name__}")
+        else:
+            if delivered:
+                order = {**order, "support_delivered_at": delivered}
+    return order, supplier
+
+
+def order_support_panel(order, supplier, page=0):
+    refs = order_support.supplier_refs(order, supplier)
+    created = order_support.as_utc(order.get("created_at"))
+    paid = order_support.as_utc(order.get("support_paid_at"))
+    delivered = order_support.delivery_time(order, supplier)
+    now = order_support.utc_now()
+    warranty, deadline = order_support.warranty_details(order, paid, delivered, now)
+    items = order_support.delivery_items(order, supplier)
+    item_refs = order_support.item_supplier_refs(order, refs, len(items))
+    order_id = order["id"]
+    uid = order["user_id"]
+    profile = user_profiles.get(uid) or {}
+    status = str(order.get("status") or "Unknown")
+    provider = order.get("provider_id")
+    username = str(profile.get("username") or "").lstrip("@")
+    buyer = customer_admin.label(profile, uid)
+    if username and buyer != "@" + username:
+        buyer += f" (@{username})"
+    supplier_label = seller_api_provider_name(provider) if provider else (
+        "Not recorded" if order.get("product_type") == "api" or refs else "Local stock"
+    )
+    lines = [
+        f"<b>Order #{order_id}</b>",
+        f"Status: {escape_html(status[:100])}",
+        f"<b>Product:</b> {escape_html(str(order.get('product') or 'Unknown')[:180])} × {escape_html(order.get('qty') or 1)}",
+        f"<b>Buyer:</b> {escape_html(buyer[:120])} · <code>{uid}</code>",
+        f"<b>Paid:</b> {format_money(order.get('total') or 0)} · {escape_html(str(order.get('payment_type') or 'Unknown')[:80])}"
+        if paid else f"<b>Order total:</b> {format_money(order.get('total') or 0)} · {escape_html(str(order.get('payment_type') or 'Unknown')[:80])}",
+        "",
+        "<b>Timing · Bangladesh (UTC+6)</b>",
+        f"<b>{'Purchased' if paid else 'Order recorded'}:</b> {order_support.dhaka_time(paid or created)}",
+        f"<b>Delivered:</b> {order_support.dhaka_time(delivered)}",
+    ]
+    if paid or created:
+        age_label = "Since purchase" if paid else "Since order was recorded"
+        lines.append(f"<b>{age_label}:</b> {escape_html(order_support.elapsed_text(now - (paid or created)))}")
+    lines.append(f"<b>Warranty:</b> {escape_html(warranty)}")
+    if deadline:
+        lines.append(f"<b>Deadline:</b> {order_support.dhaka_time(deadline)}")
+    lines.extend(["", f"<b>Supplier:</b> {escape_html(str(supplier_label)[:100])}"])
+    lines.append("<b>Supplier order ID:</b> " + (
+        ", ".join(f"<code>{escape_html(ref[:120])}</code>" for ref in refs[:5]) if refs else "Not recorded"
+    ))
+    if len(refs) > 5:
+        lines.append(f"{len(refs) - 5} more supplier references recorded.")
+    external = order.get("external_order_id")
+    if external:
+        lines.append(f"<b>Shop request ID:</b> <code>{escape_html(str(external)[:120])}</code>")
+    payment_ref = order.get("provider_payment_id") or order.get("wallet_transaction_reference") or order.get("payment_reference")
+    if payment_ref and str(payment_ref) not in refs and str(payment_ref) != ", ".join(refs):
+        lines.append(f"<b>Payment reference:</b> <code>{escape_html(str(payment_ref)[:120])}</code>")
+    for key, label in [("seller_status", "Supplier status"), ("failure_category", "Delivery issue")]:
+        if order.get(key):
+            lines.append(f"<b>{label}:</b> {escape_html(str(order[key])[:100])}")
+    evidence = recorded_order_evidence(order)
+    refund_ref = evidence.get("refund") or order.get("refund_transaction_reference")
+    lines.append(f"Refund reference: <code>{escape_html(str(refund_ref)[:120])}</code>"
+                 if refund_ref else "Refund reference: None recorded")
+    resolution = order.get("admin_resolution") or {}
+    if resolution.get("kind"):
+        review_label = ORDER_REVIEW_LABELS.get(resolution["kind"], "Closed")
+        if resolution.get("source") == "admin_attested":
+            review_label = {
+                "refund": f"Closed · admin-reported manual refund ({format_money(resolution.get('amount', 0))})",
+                "delivery": "Closed · admin-reported manual delivery",
+                "resolved": "Closed by an admin",
+            }.get(resolution["kind"], review_label)
+        for key in ("reason", "evidence"):
+            if resolution.get(key):
+                review_label += f" · {str(resolution[key])[:140]}"
+        lines.append(f"<b>Review:</b> {escape_html(review_label)}")
+    elif order.get("delivery_review_required") or status.casefold() in {"needs review", "pending_support", "paid - delivery needs review"}:
+        lines.append("<b>Delivery:</b> Needs review")
+    invites = order_support.uses_invites(order)
+    items_heading = "Activation emails" if invites else "Delivery details"
+    lines.extend(["", f"<b>{items_heading}</b> · {len(items)} recorded"])
+    rows = []
+    page = min(page, max(0, (len(items) - 1) // SUPPORT_ORDER_PAGE_SIZE))
+    offset = page * SUPPORT_ORDER_PAGE_SIZE
+    for item_index in range(offset, min(len(items), offset + SUPPORT_ORDER_PAGE_SIZE)):
+        mask = order_support.masked_email(items[item_index])
+        ref = item_refs[item_index]
+        label = "Email" if invites else "Item"
+        line = f"{label} {item_index + 1}"
+        if mask:
+            line += f" · <code>{escape_html(mask[:80])}</code>"
+        if ref:
+            line += f" · Supplier <code>{escape_html(ref[:120])}</code>"
+        lines.append(line)
+        rows.append([ops_button(f"Reveal {label.lower()} {item_index + 1}", f"order_item:{order_id}:{item_index}")])
+    if not items:
+        lines.append("No activation email recorded." if invites else "No confirmed account details are available.")
+    navigation = [
+        ops_button(label, f"order_page:{order_id}:{target}")
+        for label, target in [("Previous items", page - 1), ("More items", page + 1)]
+        if 0 <= target * SUPPORT_ORDER_PAGE_SIZE < len(items)
+    ]
+    if navigation:
+        rows.append(navigation)
+    rows.extend([
+        [ops_button("Find another order", "order_lookup"), ops_button("Customer Profile", f"profile:{uid}")],
+    ])
+    if order.get("business_invite") and status == "Processing":
+        rows.append([InlineKeyboardButton("Mark Invite Sent", callback_data=f"business_invite_sent:{order_id}")])
+    else:
+        rows.extend(order_review_keyboard(order).inline_keyboard[1:])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def reveal_support_order_item(message, order, supplier, index):
+    items = order_support.delivery_items(order, supplier)
+    if not 0 <= index < len(items):
+        await message.reply_text("No delivery details are available for that item.")
+        return
+    item = format_stock_item_full(items[index])
+    if not item:
+        await message.reply_text("No delivery details are recorded for that item.")
+        return
+    item_label = "Activation email" if order_support.uses_invites(order) else "Item"
+    label = f"Order #{order['id']} · {item_label} {index + 1}"
+    for offset in range(0, len(item), 1400):
+        await message.reply_text(
+            f"<b>{label}</b>\n<pre>{escape_html(item[offset:offset + 1400])}</pre>",
+            parse_mode="HTML", protect_content=True, disable_web_page_preview=True,
+        )
+
+
+async def send_admin_order_lookup(message, term):
+    matches = order_support.find_matches(all_orders, jero_orders, term)
+    retry = InlineKeyboardMarkup([[ops_button("Find another order", "order_lookup")]])
+    if not matches:
+        await message.reply_text("No order found.\n\n" + ADMIN_ORDER_PROMPT, reply_markup=retry, parse_mode="HTML")
+        return
+    if len(matches) > 1:
+        shown = matches[:8]
+        buttons = [[ops_button(f"Order #{order['id']}", f"order:{order['id']}")] for order in shown]
+        buttons.extend(retry.inline_keyboard)
+        text = f"{len(matches)} shop orders share this reference. Pick the shop order ID."
+        if len(matches) > len(shown):
+            text += " For the remaining matches, search by the shop order ID."
+        await message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons), protect_content=True)
+        return
+    order, supplier = await support_order_data(matches[0])
+    body, keyboard = order_support_panel(order, supplier)
+    await message.reply_text(body, reply_markup=keyboard, parse_mode="HTML", protect_content=True)
+
+
+async def admin_order_lookup_command(update, context):
+    if not private_customer_admin(update):
+        if update.effective_chat and update.effective_chat.type == "private":
+            await update.message.reply_text("Admin access is restricted.")
+        return
+    context.user_data.pop("ops_search_input", None)
+    context.user_data.pop("referral_search_input", None)
+    context.user_data.pop("ops_order_lookup_input", None)
+    if context.args:
+        await send_admin_order_lookup(update.message, " ".join(context.args))
+        return
+    context.user_data["ops_order_lookup_input"] = True
+    await update.message.reply_text(ADMIN_ORDER_PROMPT, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
+        [ops_button("Cancel", "order_cancel")],
+    ]))
+
+
 async def handle_customer_admin(update, context, parts):
     query = update.callback_query
     if not private_customer_admin(update):
@@ -10481,8 +10646,19 @@ async def handle_customer_admin(update, context, parts):
     verb = parts[1]
     admin_id = update.effective_user.id
     context.user_data.pop("ops_search_input", None)
+    context.user_data.pop("ops_order_lookup_input", None)
     if verb != "confirm":
         context.user_data.pop("ops_pending_resolution", None)
+    if verb == "order_lookup":
+        context.user_data.pop("referral_search_input", None)
+        context.user_data["ops_order_lookup_input"] = True
+        await send_inline_from_callback(query, ADMIN_ORDER_PROMPT, InlineKeyboardMarkup([
+            [ops_button("Cancel", "order_cancel")],
+        ]))
+        return
+    if verb == "order_cancel":
+        await send_inline_from_callback(query, "Order lookup closed.", admin_orders_keyboard())
+        return
     if verb == "search":
         context.user_data["ops_search_input"] = True
         await send_inline_from_callback(query, "Send a name, username, Telegram ID, order ID or recorded payment reference.")
@@ -10548,10 +10724,20 @@ async def handle_customer_admin(update, context, parts):
             return
         await send_inline_from_callback(query, "Confirmation expired or was already used.")
         return
-    if verb in {"order", "review"} and len(parts) >= 3 and parts[2].isascii() and parts[2].isdigit():
-        order = next((item for item in all_orders if str(item.get("id")) == parts[2]), None)
-        if order and verb == "order" and len(parts) == 3:
-            await send_inline_from_callback(query, order_review_details(order), order_review_keyboard(order))
+    if verb in {"order", "order_page", "order_item", "review"} and len(parts) >= 3 and re.fullmatch(r"[0-9]{1,19}", parts[2]):
+        order = find_order_by_id(int(parts[2]))
+        if order and verb in {"order", "order_page", "order_item"}:
+            index = 0
+            if verb != "order":
+                if len(parts) != 4 or not re.fullmatch(r"[0-9]{1,8}", parts[3]):
+                    return
+                index = int(parts[3])
+            display_order, supplier = await support_order_data(order)
+            if verb == "order_item":
+                await reveal_support_order_item(query.message, display_order, supplier, index)
+            else:
+                body, keyboard = order_support_panel(display_order, supplier, index)
+                await query.message.reply_text(body, reply_markup=keyboard, parse_mode="HTML", protect_content=True)
             return
         if order and verb == "review" and len(parts) == 4:
             await start_order_review_action(query, context, order, parts[3])
@@ -13691,6 +13877,8 @@ async def confirm_admin_business_invite(context, user_id, mapping, state):
         order.update(status="Invite Sent" if invite_sent else "Processing",
                      seller_order_code=order_ref, payment_reference=order_ref,
                      seller_activation_status=activation_status, seller_status=activation_status, updated_at=now_dt())
+        if invite_sent:
+            order["support_delivered_at"] = order_support.utc_now().isoformat()
         order.pop("failure_category", None)
         order.pop("delivery_review_required", None)
         tx["meta"]["fulfillment_status"] = "completed" if invite_sent else "processing"
@@ -13730,7 +13918,7 @@ def mark_business_invite_sent(order_id):
         if product_id != SELLER_ONE_BUSINESS_SLOT_ID and not is_seller_one_business_purchase_id(product_id):
             return None
         previous = dict(order)
-        order.update(status="Invite Sent", updated_at=now_dt())
+        order.update(status="Invite Sent", updated_at=now_dt(), support_delivered_at=order_support.utc_now().isoformat())
         _sync_manual_order_to_user(order)
         try:
             save_bot_state_strict()
@@ -14084,6 +14272,8 @@ async def process_api_shop_purchase(
                 order.pop("failure_category", None)
                 order.pop("delivery_review_required", None)
                 tx.update(status="Completed", updated_at=now_dt())
+                if invite_sent:
+                    order["support_delivered_at"] = order_support.utc_now().isoformat()
                 tx["meta"]["fulfillment_status"] = "completed" if invite_sent else "processing"
                 _sync_manual_order_to_user(order)
                 save_bot_state_strict()
@@ -14649,6 +14839,7 @@ def jero_reserve_order(user_id: int, mapping: dict, draft: dict) -> dict:
             "created_at": now_dt(),
             "updated_at": now_dt(),
         }
+        capture_order_support(order, mapping, paid=True)
         user_orders.setdefault(user_id, []).append(order)
         all_orders.append(order)
         user_wallet[user_id] = float(balance - total)
@@ -15788,13 +15979,15 @@ async def finalize_verified_deposit(bot, user_id: int, amount: float, txid: str)
 
 
 async def finalize_verified_order(bot, user_id: int, product_id: str, qty: int, total: float, txid: str):
+    paid_at = order_support.utc_now().isoformat()
     ok, delivered = await deliver_accounts_to_user(bot, user_id, product_id, qty)
     if not ok:
         pending_crypto_orders.pop(user_id, None)
         return False
 
     used_txids.add(txid)
-    add_order_record(user_id, product_id, qty, total, "Completed", "Crypto", delivered_items=delivered)
+    order = add_order_record(user_id, product_id, qty, total, "Completed", "Crypto", delivered_items=delivered)
+    order["support_paid_at"] = paid_at
     await notify_admin_order(bot, user_id, product_id, qty, total, "Crypto")
 
     for tx in reversed(user_transactions.get(user_id, [])):
@@ -15831,17 +16024,22 @@ async def confirm_manual_order(context: ContextTypes.DEFAULT_TYPE, order_id: int
     if order["status"] != "Waiting Manual Confirmation":
         return False, "Order is no longer pending."
 
+    paid_at = order_support.utc_now().isoformat()
     ok, delivered = await deliver_accounts_to_user(context.bot, order["user_id"], order["product_id"], order["qty"])
     if not ok:
         return False, "Not enough real stock to deliver."
 
     delivered_snapshot = snapshot_delivered_items(delivered)
     order["delivered_items"] = delivered_snapshot
+    order["support_paid_at"] = paid_at
+    order["support_delivered_at"] = order_support.utc_now().isoformat()
     set_order_status(order, "Completed")
     await notify_admin_order(context.bot, order["user_id"], order["product_id"], order["qty"], order["total"], order.get("payment_type", "Manual"))
     for user_order in user_orders.get(order["user_id"], []):
         if user_order["id"] == order_id:
             user_order["delivered_items"] = list(delivered_snapshot)
+            user_order["support_paid_at"] = order["support_paid_at"]
+            user_order["support_delivered_at"] = order["support_delivered_at"]
             set_order_status(user_order, "Completed")
             break
 
@@ -17241,11 +17439,13 @@ async def finalize_nowpayments_record(record: dict, payload: dict = None, credit
     elif kind == "order":
         product_id = record.get("product_id")
         qty = int(record.get("qty") or 1)
+        paid_at = order_support.utc_now().isoformat()
         ok, delivered = await deliver_accounts_to_user(app_instance.bot, user_id, product_id, qty)
         if ok:
-            add_order_record(
+            order = add_order_record(
                 user_id, product_id, qty, amount, "Completed", "NOWPayments", delivered_items=delivered
             )
+            order.update(support_paid_at=paid_at, provider_payment_id=payment_id)
             await notify_admin_order(app_instance.bot, user_id, product_id, qty, amount, "NOWPayments")
             add_transaction_record(
                 user_id,
@@ -18125,6 +18325,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     ensure_user(user_id, update.effective_user)
     text = update.message.text.strip()
+    if private_customer_admin(update) and context.user_data.pop("ops_order_lookup_input", False):
+        await send_admin_order_lookup(update.message, text)
+        return
     if private_customer_admin(update) and context.user_data.pop("referral_search_input", False):
         term = text[:140].casefold()
         context.user_data["referral_search_term"] = term
@@ -18139,6 +18342,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = user_state[user_id]
     step = state.get("step", "main")
     message_chat_id = getattr(getattr(update, "effective_chat", None), "id", getattr(update.message, "chat_id", None))
+
+    if (step in {"main", "orders_admin"} and re.fullmatch(r"#[0-9]{1,19}", text)
+            and not getattr(update.message, "reply_to_message", None) and private_customer_admin(update)):
+        await send_admin_order_lookup(update.message, text)
+        return
 
     if binance_pay.ORDER_ID.fullmatch(text) and getattr(update.message, "reply_to_message", None):
         try:
@@ -24106,6 +24314,7 @@ def main():
 
     app.add_handler(CommandHandler("start", start_persistent))
     app.add_handler(CommandHandler(["shop", "wallet", "topup", "orders", "support"], client_menu_command_persistent))
+    app.add_handler(CommandHandler("order", admin_order_lookup_command))
     app.add_handler(CommandHandler("admin", admin_command_persistent))
     app.add_handler(CommandHandler("myid", myid))
     app.add_handler(CommandHandler("onchain", onchain_command))
