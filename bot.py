@@ -12411,14 +12411,25 @@ SELLER_ONE_BUSINESS_API_ID = "w1_6b21d6abc8b23bd38840d7f5"
 SELLER_ONE_BUSINESS_LEGACY_API_ID = "6a9dce0478fb551b76a40871"
 
 
+def seller_one_business_remap_id() -> str:
+    return os.getenv("SELLER_ONE_BUSINESS_REMAP_FROM_ID", "").strip()
+
+
 def is_seller_one_business_purchase_id(api_product_id):
-    return str(api_product_id or "").strip().removeprefix("w1_") in {
-        SELLER_ONE_BUSINESS_API_ID.removeprefix("w1_"), SELLER_ONE_BUSINESS_LEGACY_API_ID,
-    }
+    product_id = str(api_product_id or "").strip()
+    return bool(product_id) and (
+        product_id == seller_one_business_remap_id()
+        or product_id.removeprefix("w1_") in {
+            SELLER_ONE_BUSINESS_API_ID.removeprefix("w1_"), SELLER_ONE_BUSINESS_LEGACY_API_ID,
+        }
+    )
 
 
 def business_invite_uses_seller_api(mapping):
-    return is_admin_business_invite(mapping) and os.getenv("SELLER_ONE_BUSINESS_API_ENABLED") == "1"
+    return is_admin_business_invite(mapping) and (
+        os.getenv("SELLER_ONE_BUSINESS_API_ENABLED") == "1"
+        or mapping.get("api_product_id") == seller_one_business_remap_id()
+    )
 
 
 def seller_one_business_supplier_id(mapping: dict) -> str | None:
@@ -12459,7 +12470,7 @@ def is_seller_one_business_activation(mapping: dict) -> bool:
 
 
 def migrate_paused_seller_one_business_mapping() -> bool:
-    if os.getenv("SELLER_ONE_BUSINESS_ACTIVATION_PAUSED") != "1":
+    if os.getenv("SELLER_ONE_BUSINESS_ACTIVATION_PAUSED") != "1" or seller_one_business_remap_id() == "73":
         return False
     with shop_order_lock:
         old = api_product_mappings.get("73")
@@ -12489,7 +12500,8 @@ def is_api_shop_mapping_visible(mapping: dict) -> bool:
     ):
         return False
     if (os.getenv("SELLER_ONE_BUSINESS_ACTIVATION_PAUSED") == "1"
-            and is_seller_one_business_activation(mapping) and not is_admin_business_invite(mapping)):
+            and is_seller_one_business_activation(mapping) and not is_admin_business_invite(mapping)
+            and str(mapping.get("api_product_id")) != seller_one_business_remap_id()):
         return False
     api_product_id = str(mapping.get("api_product_id") or "").strip()
     category_id = str(mapping.get("category_id") or "").strip()
@@ -17662,6 +17674,19 @@ async def post_init(application):
         save_bot_state_strict()
     if initialize_admin_business_invite():
         save_bot_state_strict()
+    if not seller_one_business_remap_id():
+        for mapping_key, mapping in saved_api_shop_mappings():
+            name = " ".join(api_mapping_display_name(mapping).split())
+            product_id = _saved_api_mapping_identity(mapping_key, mapping)
+            if (mapping_provider_id(mapping) == "default" and re.fullmatch(r"[A-Za-z0-9_-]{1,65}", product_id)
+                    and re.search(r"chat\s*gpt.*business|business.*chat\s*gpt", name, re.IGNORECASE)):
+                print(
+                    f"Seller One saved Business listing: id={product_id} name={name[:90]} "
+                    f"price={api_shop_mapping_price(mapping)} stock={api_shop_mapping_stock(mapping)} "
+                    f"enabled={_buyer_api_bool_value(mapping.get('enabled'))} "
+                    f"missing={_buyer_api_bool_value(mapping.get('seller_missing'))} "
+                    f"was_enabled={_buyer_api_bool_value(mapping.get('enabled_before_missing'))}"
+                )
     if initialize_api_stock_display_override():
         save_bot_state_strict()
     await application.bot.set_my_commands([
