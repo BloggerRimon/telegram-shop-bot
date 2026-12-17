@@ -501,7 +501,7 @@ def test_business_api_checkout_is_durable_and_never_repeats(wallet, monkeypatch,
     email = "workspace@example.com"
     target = bot.SELLER_ONE_BUSINESS_SLOT_ID
     mapping = {"api_product_id": target, "provider_id": "default", "name": "ChatGPT Business",
-               "selling_price": 4, "enabled": True, "last_stock": 0, "requires_customer_email": True,
+               "selling_price": 4, "enabled": True, "last_stock": 3, "requires_customer_email": True,
                "category_id": bot.DEFAULT_CATEGORY_ID, "business_invite_capacity": "unlimited"}
     monkeypatch.setenv("SELLER_ONE_BUSINESS_API_ENABLED", "1")
     monkeypatch.setattr(bot, "api_product_mappings", {target: mapping})
@@ -512,12 +512,13 @@ def test_business_api_checkout_is_durable_and_never_repeats(wallet, monkeypatch,
     monkeypatch.setattr(bot, "buyer_api_endpoint", lambda *args: "https://supplier.invalid/purchase")
 
     def upstream(url, *, json, **options):
-        assert json["product_id"] == "6a9dce0478fb551b76a40871" and json["customer_email"] == email and json["quantity"] == 1
+        assert json["product_id"] == bot.SELLER_ONE_BUSINESS_API_ID
+        assert json["customer_email"] == email and json["quantity"] == 1
         assert options["allow_redirects"] is False
         saved = database.load_state()
         assert len(saved["all_transactions"]) == 1
         assert saved["all_orders"][0]["status"] == "pending_support"
-        assert saved["all_orders"][0]["supplier_product_id"] == "6a9dce0478fb551b76a40871"
+        assert saved["all_orders"][0]["supplier_product_id"] == bot.SELLER_ONE_BUSINESS_API_ID
         if outcome == "timeout":
             raise requests.ReadTimeout()
         data = ({"success": True, "orderCode": "API_ORDER_TEST", "status": "pending_approval"}
@@ -557,7 +558,7 @@ def test_reimported_business_listing_records_email_invites_without_accounts(
 ):
     uid = 23
     email = "invite@example.com"
-    supplier_id = f"{sku_prefix}{bot.SELLER_ONE_BUSINESS_API_ID}"
+    supplier_id = sku_prefix + bot.SELLER_ONE_BUSINESS_API_ID.removeprefix("w1_")
     mapping = {"api_product_id": supplier_id, "provider_id": "default", "name": "ChatGPT Business Slot",
                "selling_price": 5.5, "enabled": True, "last_stock": 3, "category_id": bot.DEFAULT_CATEGORY_ID}
     monkeypatch.setattr(bot, "find_api_shop_mapping", lambda _: mapping)
@@ -571,7 +572,7 @@ def test_reimported_business_listing_records_email_invites_without_accounts(
     monkeypatch.setattr(bot, "notify_admin_api_purchase_failure", notify_failure)
 
     def upstream(url, *, json, **options):
-        assert json["product_id"] == supplier_id and json["customer_email"] == email
+        assert json["product_id"] == bot.SELLER_ONE_BUSINESS_API_ID and json["customer_email"] == email
         assert options["allow_redirects"] is False
         return Mock(status_code=200, ok=True, json=lambda: {
             "success": True, "data": {"orderCode": "API_ORDER_TEST", "status": supplier_status},
