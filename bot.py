@@ -2455,8 +2455,12 @@ def purchase_buyer_api_product(
         provider_type == "telegram_buyer"
         and provider_id == "default"
         and is_seller_one_business_purchase_id(api_product_id)
-        and bool(customer_email)
     )
+    if business_activation:
+        customer_email = str(customer_email or "").strip()
+        if not customer_email:
+            raise BuyerAPIError("A customer email is required for this Business Slot.", "not_sent")
+        api_product_id = SELLER_ONE_BUSINESS_API_ID
     headers = None
     if provider_type == "warzone_v1":
         # A read-only request must succeed before creating a chargeable order.
@@ -7690,9 +7694,10 @@ def _sync_api_product_mapping_validity_unlocked(
         if mapping_provider_id(mapping) != provider_id:
             continue
         api_product_id = _saved_api_mapping_identity(mapping_key, mapping)
-        if is_admin_business_invite(mapping):
+        supplier_product_id = seller_one_business_supplier_id(mapping)
+        if is_admin_business_invite(mapping) and not supplier_product_id:
             continue
-        current_product = current_products.get(api_product_id)
+        current_product = current_products.get(supplier_product_id or api_product_id)
         if current_product is None:
             if not allow_missing:
                 continue
@@ -7711,6 +7716,16 @@ def _sync_api_product_mapping_validity_unlocked(
 
         was_missing = _buyer_api_bool_value(mapping.get("seller_missing"))
         fresh_snapshot = _api_product_mapping_snapshot(current_product, provider_id)
+        supplier_changed = supplier_product_id and mapping.get("supplier_product_id") != supplier_product_id
+        if supplier_product_id:
+            fresh_snapshot.update(
+                api_product_id=api_product_id,
+                supplier_product_id=supplier_product_id,
+                requires_customer_email=True,
+                is_slot_product=True,
+            )
+            if api_product_id != supplier_product_id:
+                fresh_snapshot.pop("name", None)
         if str(fresh_snapshot.get("name") or "").strip().lower() in {"", "n/a"}:
             fresh_snapshot.pop("name", None)
         if fresh_snapshot.get("api_cost") is None:
@@ -7734,6 +7749,13 @@ def _sync_api_product_mapping_validity_unlocked(
             result["restored"] += 1
         else:
             result["updated"] += 1
+        if supplier_changed:
+            print(
+                f"Seller One Business Slot mapped: local_id={api_product_id} "
+                f"supplier_id={supplier_product_id} cost={mapping.get('api_cost')} "
+                f"stock={mapping.get('last_stock')} price={mapping.get('selling_price')} "
+                f"enabled={_buyer_api_bool_value(mapping.get('enabled'))}"
+            )
 
     normalize_shop_order()
     return result
@@ -8544,6 +8566,11 @@ def render_api_shop_mapping_detail(mapping_key: str, mapping: dict) -> str:
             f"<b>API Cost:</b> {api_cost_text}\n"
             f"<b>Profit:</b> {format_money(profit) if profit is not None else 'N/A'}"
         )
+    supplier_product_id = str(mapping.get("supplier_product_id") or "").strip()
+    supplier_id_line = (
+        f"<b>Supplier product ID:</b> <code>{escape_html(supplier_product_id)}</code>\n"
+        if supplier_product_id and supplier_product_id != api_product_id else ""
+    )
     custom_name_status = "Set" if str(mapping.get("custom_name") or "").strip() else "Not set"
     details_status = "Set" if str(mapping.get("details") or "").strip() else "Not set"
     if _product_custom_emoji_id(mapping):
@@ -8567,6 +8594,7 @@ def render_api_shop_mapping_detail(mapping_key: str, mapping: dict) -> str:
         f"(<code>{escape_html(mapping_provider_id(mapping))}</code>)\n"
         f"<b>Original API name:</b> {escape_html(str(mapping.get('name') or 'N/A'))}\n"
         f"<b>API product ID:</b> <code>{escape_html(api_product_id or 'N/A')}</code>\n"
+        f"{supplier_id_line}"
         f"<b>Status:</b> {status}\n"
         f"<b>Category:</b> {escape_html(_api_mapping_category_name(mapping))}\n"
         f"{pricing_text}\n"
@@ -12379,17 +12407,31 @@ def render_shop_menu_text(user_id: int = None, context: dict = None, result_coun
 
 
 SELLER_ONE_BUSINESS_SLOT_ID = "w1_6b0ea7edd2a88a90e4919d5d"
-SELLER_ONE_BUSINESS_API_ID = "6a9dce0478fb551b76a40871"
+SELLER_ONE_BUSINESS_API_ID = "w1_6b21d6abc8b23bd38840d7f5"
+SELLER_ONE_BUSINESS_LEGACY_API_ID = "6a9dce0478fb551b76a40871"
 
 
 def is_seller_one_business_purchase_id(api_product_id):
-    return str(api_product_id or "").strip() in {
-        SELLER_ONE_BUSINESS_API_ID, f"w1_{SELLER_ONE_BUSINESS_API_ID}",
+    return str(api_product_id or "").strip().removeprefix("w1_") in {
+        SELLER_ONE_BUSINESS_API_ID.removeprefix("w1_"), SELLER_ONE_BUSINESS_LEGACY_API_ID,
     }
 
 
 def business_invite_uses_seller_api(mapping):
     return is_admin_business_invite(mapping) and os.getenv("SELLER_ONE_BUSINESS_API_ENABLED") == "1"
+
+
+def seller_one_business_supplier_id(mapping: dict) -> str | None:
+    if mapping_provider_id(mapping) == "default" and (
+        business_invite_uses_seller_api(mapping)
+        or is_seller_one_business_purchase_id(mapping.get("api_product_id"))
+    ):
+        return SELLER_ONE_BUSINESS_API_ID
+    return None
+
+
+def business_invite_has_manual_capacity(mapping: dict) -> bool:
+    return is_admin_business_invite(mapping) and not business_invite_uses_seller_api(mapping)
 
 
 def is_admin_business_invite(mapping: dict) -> bool:
@@ -12525,8 +12567,9 @@ def api_shop_product_row(mapping: dict, styled: bool = True, user_id: int = None
     name = localized_api_product_name(mapping, user_id)
     selling_price = _buyer_api_numeric_value(mapping.get("selling_price"))
     stock = _buyer_api_numeric_value(mapping.get("last_stock"))
-    out_of_stock = not is_admin_business_invite(mapping) and stock is not None and stock <= 0
-    if is_admin_business_invite(mapping):
+    manual_capacity = business_invite_has_manual_capacity(mapping)
+    out_of_stock = not manual_capacity and stock is not None and stock <= 0
+    if manual_capacity:
         stock_label = "📦 ∞"
     elif out_of_stock:
         stock_label = (f"❌ {t(user_id, 'out_of_stock')}" if is_jero_mapping(mapping)
@@ -12586,7 +12629,7 @@ def render_api_shop_product_details(mapping: dict, user_id: int = None) -> str:
     stock = displayed_supplier_stock(mapping)
     details_text = api_shop_mapping_details_html(mapping, user_id)
     manual_invite = is_admin_business_invite(mapping)
-    unlimited = manual_invite or api_stock_displays_infinity(mapping, stock)
+    unlimited = business_invite_has_manual_capacity(mapping) or api_stock_displays_infinity(mapping, stock)
     if unlimited:
         stock_text = "∞"
     elif stock is None:
@@ -12595,7 +12638,7 @@ def render_api_shop_product_details(mapping: dict, user_id: int = None) -> str:
         stock_text = str(int(stock))
     else:
         stock_text = str(stock)
-    availability_line = f"<b>{t(user_id, 'currently_unavailable')}</b>\n" if not manual_invite and stock is not None and stock <= 0 else ""
+    availability_line = f"<b>{t(user_id, 'currently_unavailable')}</b>\n" if not unlimited and stock is not None and stock <= 0 else ""
     activation_line = (
         f"📧 <b>{t(user_id, 'slot_email_required')}</b>\n\n"
         if api_mapping_requires_customer_email(mapping)
@@ -12618,7 +12661,7 @@ def api_shop_product_details_keyboard(mapping: dict, styled: bool = True, user_i
     back_callback = "back_shop_cards"
     rows = []
     stock = api_shop_mapping_stock(mapping)
-    if is_api_shop_mapping_visible(mapping) and (is_admin_business_invite(mapping) or stock != 0):
+    if is_api_shop_mapping_visible(mapping) and (business_invite_has_manual_capacity(mapping) or stock != 0):
         token = api_shop_callback_token(mapping.get("api_product_id"), mapping_provider_id(mapping))
         requires_email = api_mapping_requires_customer_email(mapping)
         rows.append([make_styled_inline_button(
@@ -12739,7 +12782,11 @@ def validate_api_shop_purchase(mapping: dict, quantity: int, user_id: int = None
     if not is_api_shop_mapping_visible(mapping):
         return t(user_id, "product_no_longer_available")
     if is_admin_business_invite(mapping):
-        return "" if type(quantity) is int and quantity == 1 else t(user_id, "invalid_quantity")
+        if type(quantity) is not int or quantity != 1:
+            return t(user_id, "invalid_quantity")
+        if business_invite_uses_seller_api(mapping) and api_shop_mapping_stock(mapping) == 0:
+            return t(user_id, "product_unavailable")
+        return ""
     try:
         provider = get_seller_api_provider(mapping_provider_id(mapping))
     except BuyerAPIError:
@@ -13600,6 +13647,9 @@ async def confirm_admin_business_invite(context, user_id, mapping, state):
         await context.bot.send_message(user_id, "Please reopen the product to confirm your email and total.")
         return
     supplier_id = SELLER_ONE_BUSINESS_API_ID if business_invite_uses_seller_api(mapping) else None
+    if supplier_id and (mapping.get("seller_missing") or api_shop_mapping_stock(mapping) == 0):
+        await context.bot.send_message(user_id, t(user_id, "product_unavailable"))
+        return
     reservation = reserve_mapped_wallet_purchase(
         user_id, mapping, 1, float(price), float(price),
         f"business-invite:{user_id}:{state['nonce']}", invite_email=emails[0],
