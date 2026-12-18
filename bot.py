@@ -2827,14 +2827,70 @@ def seller_api_public_mapped_product_id(mapping: dict) -> str:
     return "mapped_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
 
 
+CHATGPT_PLUS_LOCAL_ID = "p1"
+CHATGPT_PLUS_SELLER_ONE_ID = "w1_6b203151c3fc8a99a262a99a"
+
+
+def chatgpt_plus_supplier_mapping():
+    sku = os.getenv("CHATGPT_PLUS_SUPPLIER_ID", CHATGPT_PLUS_SELLER_ONE_ID).strip()
+    if not sku or CHATGPT_PLUS_LOCAL_ID not in PRODUCTS:
+        return None
+    return api_product_mappings.get(seller_api_mapping_key(sku, "default"))
+
+
+def available_chatgpt_plus_supplier(mapping, retail_price) -> int:
+    if not mapping or not is_api_shop_mapping_visible(mapping) or api_mapping_requires_customer_email(mapping):
+        return 0
+    cost = safe_decimal(mapping.get("api_cost"))
+    retail = safe_decimal(retail_price)
+    configured_cap = os.getenv("CHATGPT_PLUS_MAX_COST", "").strip()
+    cap = safe_decimal(configured_cap) if configured_cap else retail
+    if any(value is None or not value.is_finite() or value <= 0 for value in (cost, retail, cap)):
+        return 0
+    if cost > min(cap, retail):
+        return 0
+    return displayed_supplier_stock(mapping) or 0
+
+
+def customer_product_stock(product_id, user_id=None):
+    if product_id != CHATGPT_PLUS_LOCAL_ID or is_manual_delivery_product(product_id):
+        return get_display_stock(product_id)
+    local = get_product_stock(product_id)
+    if local:
+        return local
+    return available_chatgpt_plus_supplier(chatgpt_plus_supplier_mapping(), get_product_price(product_id, user_id))
+
+
+async def check_chatgpt_plus_supplier(mapping, quantity, unit_price):
+    if quantity > available_chatgpt_plus_supplier(mapping, unit_price):
+        return False
+    try:
+        products, _ = await asyncio.to_thread(fetch_buyer_api_products, "default")
+    except BuyerAPIError:
+        return False
+    product = next((item for item in products if _buyer_api_product_id(item) == mapping["api_product_id"]), None)
+    if not product:
+        return False
+    fresh = _api_product_mapping_snapshot(product, "default")
+    # Evaluate the current quote without overwriting inventory data from the sync worker.
+    quote = {**mapping, **fresh}
+    return (chatgpt_plus_supplier_mapping() is mapping and not get_product_stock(CHATGPT_PLUS_LOCAL_ID)
+            and quantity <= available_chatgpt_plus_supplier(quote, unit_price))
+
+
 def seller_api_resolve_product(public_product_id: str):
     public_product_id = str(public_product_id or "").strip()
     for product_id, product in PRODUCTS.items():
         if not is_manual_delivery_product(product) and seller_api_public_local_product_id(product_id) == public_product_id:
             return "local", str(product_id), product
+    plus_mapping = chatgpt_plus_supplier_mapping()
     for mapping_key, mapping in api_product_mappings.items():
         if (isinstance(mapping, dict) and not is_admin_business_invite(mapping)
                 and seller_api_public_mapped_product_id(mapping) == public_product_id):
+            if mapping is plus_mapping:
+                product = PRODUCTS[CHATGPT_PLUS_LOCAL_ID]
+                if not is_manual_delivery_product(product):
+                    return "local", CHATGPT_PLUS_LOCAL_ID, product
             return "api", str(mapping_key), mapping
     return None, None, None
 
@@ -2849,6 +2905,8 @@ def seller_api_product_item(product_type: str, internal_id: str, product: dict, 
         price = safe_decimal((product or {}).get("price"))
         accounts = (product or {}).get("accounts")
         stock = len(accounts) if isinstance(accounts, list) else 0
+        if internal_id == CHATGPT_PLUS_LOCAL_ID and not stock:
+            stock = available_chatgpt_plus_supplier(chatgpt_plus_supplier_mapping(), price)
         public_id = seller_api_public_local_product_id(internal_id)
         requires_email = any(_buyer_api_bool_value((product or {}).get(key)) for key in (
             "requires_customer_email", "requiresCustomerEmail", "is_slot_product", "isSlotProduct",
@@ -2896,8 +2954,9 @@ def build_seller_api_product_list(language: str = "en") -> list:
         if item and item["_id"] not in seen_public_ids:
             products.append(item)
             seen_public_ids.add(item["_id"])
+    plus_mapping = chatgpt_plus_supplier_mapping()
     for mapping_key, mapping in api_product_mappings.items():
-        if not isinstance(mapping, dict):
+        if not isinstance(mapping, dict) or mapping is plus_mapping:
             continue
         item = seller_api_product_item("api", str(mapping_key), mapping, language)
         if item and item["_id"] not in seen_public_ids:
@@ -3161,14 +3220,21 @@ async def _seller_api_purchase_mapped(
     quantity: int,
     customer_emails: list,
     webhook_url: str,
+    *,
+    local_product=None,
 ):
     if not is_api_shop_mapping_visible(mapping):
         return 409, {"success": False, "error": "product_unavailable"}
     known_stock = api_shop_mapping_stock(mapping)
     if known_stock is not None and quantity > known_stock:
         return 409, {"success": False, "error": "out_of_stock"}
-    unit_price = safe_decimal(mapping.get("selling_price"))
+    product = mapping if local_product is None else local_product
+    unit_price = safe_decimal(product.get("selling_price" if local_product is None else "price"))
     if unit_price is None or unit_price <= 0:
+        return 409, {"success": False, "error": "product_unavailable"}
+    if local_product is not None and not await check_chatgpt_plus_supplier(mapping, quantity, unit_price):
+        return 409, {"success": False, "error": "out_of_stock"}
+    if local_product is not None and safe_decimal(local_product.get("price")) != unit_price:
         return 409, {"success": False, "error": "product_unavailable"}
     total = (unit_price * quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     client_balance = seller_api_client_active_balance(seller_api_clients[client_id])
@@ -3186,7 +3252,7 @@ async def _seller_api_purchase_mapped(
     order = add_seller_api_order_record(
         client_id,
         public_product_id,
-        api_mapping_display_name(mapping),
+        api_mapping_display_name(mapping) if local_product is None else local_product.get("name", CHATGPT_PLUS_LOCAL_ID),
         "api",
         quantity,
         unit_price,
@@ -3258,6 +3324,8 @@ async def _seller_api_purchase_mapped(
         if completed:
             response["message"] = "Workspace invite sent to the supplied email."
     if completed:
+        if local_product is not None:
+            response.pop("status", None)
         return 200, response
     response["message"] = "Order received and processing"
     return 200, response
@@ -3301,6 +3369,14 @@ async def process_seller_api_client_purchase(bot, client_id: str, payload: dict)
         if not seller_api_validate_webhook_url(webhook_url):
             return 400, {"success": False, "error": "invalid_webhook_url"}
         if product_type == "local":
+            if internal_id == CHATGPT_PLUS_LOCAL_ID and not get_product_stock(internal_id):
+                mapping = chatgpt_plus_supplier_mapping()
+                if not mapping:
+                    return 409, {"success": False, "error": "out_of_stock"}
+                return await _seller_api_purchase_mapped(
+                    bot, client_id, public_product_id, mapping, quantity, customer_emails, webhook_url,
+                    local_product=product,
+                )
             return await _seller_api_purchase_local(
                 bot, client_id, public_product_id, internal_id, product,
                 quantity, customer_emails, webhook_url,
@@ -9099,8 +9175,8 @@ def buy_qty_keyboard(product_id: str, styled: bool = True, user_id: int = None) 
     menu_style = "danger" if styled else None
     tiers = get_bulk_pricing_tiers(PRODUCTS.get(product_id, {}))
     if tiers:
-        stock = get_display_stock(product_id)
-        if not is_manual_delivery_product(product_id):
+        stock = customer_product_stock(product_id, user_id)
+        if product_id != CHATGPT_PLUS_LOCAL_ID and not is_manual_delivery_product(product_id):
             stock = min(stock, get_product_stock(product_id))
         quick_quantities = [1] if stock >= 1 else []
         for tier in tiers:
@@ -11332,7 +11408,7 @@ def render_bulk_pricing_offers(product, user_id: int = None) -> str:
 def render_product_details(product_id: str, user_id: int = None) -> str:
     product = PRODUCTS[product_id]
     detail_lines = localized_product_details_html(product, user_id)
-    stock = get_display_stock(product_id)
+    stock = customer_product_stock(product_id, user_id)
     duration = format_duration_text(product.get("month", ""))
     duration_line = f"<b>{t(user_id, 'duration')}:</b> {duration}\n" if duration else ""
     bulk_offers = render_bulk_pricing_offers(product, user_id)
@@ -13152,8 +13228,9 @@ def build_customer_storefront_catalog(user_id: int = None) -> list:
         item["search_values"] = _storefront_search_values(product, name)
         items.append(item)
     api_offset = fallback_position + len(product_order)
+    plus_mapping = chatgpt_plus_supplier_mapping()
     for mapping_index, (_, mapping) in enumerate(saved_api_shop_mappings()):
-        if not is_api_shop_mapping_visible(mapping):
+        if mapping is plus_mapping or not is_api_shop_mapping_visible(mapping):
             continue
         price = api_shop_mapping_price(mapping)
         if price is None:
@@ -13307,7 +13384,7 @@ def shop_product_rows(product_ids: list, user_id: int = None, styled: bool = Tru
         if not _storefront_local_visible(product):
             continue
         display_name = localized_product_name(product, user_id)
-        stock = get_display_stock(product_id)
+        stock = customer_product_stock(product_id, user_id)
         month = format_duration_text(product.get("month", ""))
         month_part = f" {month}" if month else ""
         price_text = format_product_price_for_user(product_id, user_id)
@@ -13353,6 +13430,7 @@ def visible_configured_product_items(category_id: str, ordered_items: list = Non
                 mapping = api_product_mapping_by_id(item.split(":", 1)[1])
                 if (
                     mapping and mapping.get("category_id") == category_id
+                    and mapping is not chatgpt_plus_supplier_mapping()
                     and is_api_shop_mapping_visible(mapping)
                 ):
                     visible.append(item)
@@ -13569,7 +13647,7 @@ async def open_local_storefront_product(query, user_id: int, product_id: str):
             shop_return_keyboard(styled=False, user_id=user_id),
         )
         return False
-    if get_display_stock(product_id) <= 0:
+    if customer_product_stock(product_id, user_id) <= 0:
         await send_shop_inline_with_style_fallback(
             query,
             render_product_details(product_id, user_id),
@@ -13800,7 +13878,8 @@ async def notify_admin_api_purchase_success(
             print(f"Mapped purchase success alert failed for admin_id={admin_id}: {type(exc).__name__}")
 
 
-def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key, *, invite_email=None, supplier_product_id=None):
+def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key, *,
+                                   invite_email=None, supplier_product_id=None, local_product_id=None):
     with topup_credit_lock:
         balance = wallet_balance_usd(user_id)
         amount = wallet_usd(total)
@@ -13808,6 +13887,10 @@ def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total
             return None
         previous_balance = user_wallet[user_id]
         order = add_api_pending_support_order_record(user_id, mapping, quantity, unit_price, total, "reserved")
+        if local_product_id:
+            local_product = PRODUCTS[local_product_id]
+            order.update(product_id=local_product_id, product=local_product["name"])
+            capture_order_support(order, local_product, paid=True)
         tx = add_transaction_record(user_id, "Wallet Purchase", total, "Reserved", {
             "order_id": order["id"], "product_type": "api", "api_product_id": mapping.get("api_product_id"),
             "qty": quantity, "wallet_request_key": request_key,
@@ -14123,6 +14206,8 @@ async def process_api_shop_purchase(
     quantity: int,
     customer_emails=None,
     request_key=None,
+    *,
+    local_product_id=None,
 ):
     mapping = find_api_shop_mapping(callback_token)
     if mapping is not None and is_jero_mapping(mapping):
@@ -14166,6 +14251,17 @@ async def process_api_shop_purchase(
 
     unit_price = api_shop_mapping_price(mapping)
     total = float(wallet_usd(Decimal(str(unit_price)) * quantity))
+    if local_product_id or mapping is chatgpt_plus_supplier_mapping():
+        if local_product_id != CHATGPT_PLUS_LOCAL_ID or mapping is not chatgpt_plus_supplier_mapping():
+            await context.bot.send_message(user_id, t(user_id, "product_unavailable"), reply_markup=api_wallet_top_up(user_id))
+            return False
+        unit_price, total = calculate_order_total(local_product_id, quantity, user_id)
+        if not await check_chatgpt_plus_supplier(mapping, quantity, unit_price):
+            await context.bot.send_message(user_id, f"❌ {t(user_id, 'product_unavailable')}")
+            return False
+        if calculate_order_total(local_product_id, quantity, user_id) != (unit_price, total):
+            await context.bot.send_message(user_id, f"❌ {t(user_id, 'invalid_price')}")
+            return False
     if total <= 0:
         await context.bot.send_message(user_id, f"❌ {t(user_id, 'invalid_price')} {t(user_id, 'please_contact_support')}")
         return False
@@ -14188,8 +14284,11 @@ async def process_api_shop_purchase(
 
     api_purchase_in_progress.add(user_id)
     try:
-        request_key = f"mapped:{user_id}:{request_key or secrets.token_hex(16)}"
-        reservation = reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key)
+        source = "local" if local_product_id else "mapped"
+        request_key = f"{source}:{user_id}:{request_key or secrets.token_hex(16)}"
+        reservation = reserve_mapped_wallet_purchase(
+            user_id, mapping, quantity, unit_price, total, request_key, local_product_id=local_product_id,
+        )
         if reservation is None:
             await context.bot.send_message(user_id, "This wallet payment could not be reserved or was already submitted.")
             return False
@@ -15872,7 +15971,24 @@ async def send_allocated_accounts(bot, user_id: int, product_id: str, delivered:
         await bot.send_message(chat_id=user_id, text=guide)
 
 
+def api_wallet_top_up(user_id):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"💳 {t(user_id, 'top_up')}", callback_data="user_dashboard_topup")],
+        [InlineKeyboardButton(f"⬅️ {t(user_id, 'back')}", callback_data="back_shop_cards")],
+    ])
+
+
 async def process_wallet_purchase(update_or_query, context: ContextTypes.DEFAULT_TYPE, user_id: int, product_id: str, qty: int, total: float):
+    if product_id == CHATGPT_PLUS_LOCAL_ID and not get_product_stock(product_id):
+        mapping = chatgpt_plus_supplier_mapping()
+        if mapping and qty > 0 and customer_product_stock(product_id, user_id) >= qty:
+            token = api_shop_callback_token(mapping["api_product_id"], "default")
+            return await process_api_shop_purchase(
+                context, user_id, token, qty, request_key=wallet_request_key(update_or_query),
+                local_product_id=product_id,
+            )
+        await context.bot.send_message(user_id, f"❌ {t(user_id, 'product_unavailable')}")
+        return False
     request_key = f"local:{user_id}:{wallet_request_key(update_or_query)}"
     amount = wallet_usd(total)
     with topup_credit_lock:
@@ -19730,7 +19846,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ========= CLIENT BUY =========
     if step == "buy_custom_qty":
         product_id = state["product_id"]
-        stock = get_display_stock(product_id)
+        stock = customer_product_stock(product_id, user_id)
         try:
             qty = int(text)
             if qty <= 0:
@@ -19780,6 +19896,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user_state[user_id] = {"step": "main"}
             return
 
+        if product_id == CHATGPT_PLUS_LOCAL_ID and not get_product_stock(product_id):
+            await update.message.reply_text(t(user_id, "wallet_not_enough"), reply_markup=api_wallet_top_up(user_id))
+            return
         user_state[user_id] = {"step": "buy_payment_method", "product_id": product_id, "qty": qty, "total": total}
         await update.message.reply_text(render_buy_summary(product_id, qty, user_wallet[user_id], user_id), reply_markup=payment_method_keyboard("buy", user_id=user_id), parse_mode="HTML")
         return
@@ -23604,6 +23723,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("api_shop_buy_"):
         callback_token = data.replace("api_shop_buy_", "", 1)
+        plus_mapping = chatgpt_plus_supplier_mapping()
+        if plus_mapping and callback_token == api_shop_callback_token(plus_mapping["api_product_id"], "default"):
+            await open_local_storefront_product(query, user_id, CHATGPT_PLUS_LOCAL_ID)
+            return
         mapping = find_api_shop_mapping(callback_token)
         if mapping is None:
             await send_shop_inline_with_style_fallback(
@@ -23727,6 +23850,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("api_shop_view_"):
         callback_token = data.replace("api_shop_view_", "", 1)
+        plus_mapping = chatgpt_plus_supplier_mapping()
+        if plus_mapping and callback_token == api_shop_callback_token(plus_mapping["api_product_id"], "default"):
+            await open_local_storefront_product(query, user_id, CHATGPT_PLUS_LOCAL_ID)
+            return
         mapping = find_api_shop_mapping(callback_token)
         if mapping is not None and is_jero_mapping(mapping):
             if not await jero_refresh_inventory(context.bot, mapping_provider_id(mapping)):
@@ -23786,7 +23913,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         qty = int(qty_str)
-        stock = get_display_stock(product_id)
+        stock = customer_product_stock(product_id, user_id)
         if qty > stock:
             await send_shop_inline_with_style_fallback(
                 query,
@@ -23833,6 +23960,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if wallet_balance_usd(user_id) >= wallet_usd(total):
             await process_wallet_purchase(query, context, user_id, product_id, qty, total)
             user_state[user_id] = {"step": "main"}
+            return
+        if product_id == CHATGPT_PLUS_LOCAL_ID and not get_product_stock(product_id):
+            await send_inline_from_callback(query, t(user_id, "wallet_not_enough"), api_wallet_top_up(user_id))
             return
         user_state[user_id] = {"step": "buy_payment_method", "product_id": product_id, "qty": qty, "total": total}
         await send_inline_from_callback(query, render_buy_summary(product_id, qty, user_wallet[user_id], user_id), payment_method_keyboard("buy", user_id=user_id))
