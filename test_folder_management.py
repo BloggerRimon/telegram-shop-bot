@@ -269,7 +269,9 @@ def test_selection_rejects_stale_revision_and_unauthorized_or_group_access(catal
 def test_preview_grid_callbacks_never_purchase_and_hidden_folders_omitted(catalog):
     f, _ = catalog
     for n in range(5):
-        fd.create_folder(bot, f"Brand {n}", "📁")
+        cid = fd.create_folder(bot, f"Brand {n}", "📁")
+        f.add_local(f"brand{n}", f"Brand item {n}", 1)
+        fd.move_products(bot, cid, [f"product:brand{n}"])
     fd.edit_folder(bot, "claude", visible=False)
     d = fd.layout(bot)
     _, kb = fd.preview_root(bot, d, f.user_id, 0)
