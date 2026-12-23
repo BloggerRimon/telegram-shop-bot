@@ -1,34 +1,60 @@
-# Folder Management (draft phase)
+# Folder management and customer menu
 
 Open **Admin → Categories → Folder Management (Draft)**. The legacy category
-actions remain available; they still edit the live catalog immediately.
+controls remain available and continue to edit the original catalog.
+
+## Organize the draft
 
 - Create a folder with a name and normal emoji or Telegram custom emoji.
-- Manage an existing folder: rename, change emoji, bulk add/remove local and
-  mapped API products, hide/show, delete, reorder.
-- Reorder folders by one exact position or move up/down. Grid order is
-  left-to-right then top-to-bottom.
-- Choose a folder's product list to reorder packages; move them to Uncategorized
-  without deleting the product.
-- Bulk selection supports search and multiple pages. Nothing is moved until
-  Save Selected is pressed.
-- Preview the draft grid and its package menus with current live prices/stock.
-  Preview has no purchase, notify or checkout callbacks.
-- Reset Draft copies the currently configured live layout; it does not delete
-  live data.
+- Rename folders, edit the emoji, show/hide, delete, reorder, and bulk add or
+  remove existing local and API products using search and multiple pages.
+- Set a folder or package to an exact position or move it up/down. The grid
+  follows the configured order left to right, then top to bottom.
+- Removing products or deleting draft folders returns the item references to
+  Uncategorized. It never deletes actual products.
+- Preview the 3-column folder grid and full-width package rows with current
+  prices, stock and availability. Preview has no purchase or notify callbacks.
+- Reset Draft copies the currently published design, or the original layout
+  when the new design is not active.
 
-Existing category IDs (including token folders), canonical local and API item
-identities, and existing configured order are imported. Draft-only folders get
-new stable IDs. Draft persistence is part of the bot state. Draft records hold
-only layout metadata and product references, not products or credentials.
-Catalog additions are projected into the draft without changing prior explicit
-placements. A live-layout signature warns the admin if the live layout changes.
-Draft deletion returns both kinds of products to Uncategorized in the draft.
+## Publish safely
 
-**No publishing or customer-menu changes are implemented in this phase.** The
-existing customer navigation, checkout, wallet, stock and fulfillment code are
-not replaced. The next phase must implement an explicit validated publish flow
-and handle changes to the live layout made since draft creation.
+A deployment of this code does **not** activate the new customer design. Old
+state has no published layout, so the original customer menu stays active.
+Existing draft state is loaded unchanged and reconciled with current product
+identities. After reviewing the preview, choose **Publish New Design**, review
+folder and product counts, then **Confirm Publish**. The private admin-only,
+single-use confirmation is invalidated by a draft or catalog layout change.
+If the original catalog changed, the review explicitly warns that the draft
+layout takes precedence for existing assignments. A failed save restores the
+previous in-memory draft and active design and reports an error.
 
-The legacy category count and delete actions also include mapped API products
-now, preventing orphaned mappings after a legacy folder deletion.
+The published layout is a separate durable snapshot of folder metadata and
+canonical item references. It never writes prices, stock, credentials, order,
+wallet, payment, product IDs, or legacy placement fields. Subsequent draft
+edits are isolated until the admin publishes again. **Restore Original Design**
+with confirmation switches back to the legacy menu and preserves the draft.
+
+## Customer browsing
+
+The root uses three folder buttons per row, up to 24 folders per page; remaining
+uncategorized products have a separate full-width entry when available. Packages
+use full-width rows, 15 per page, from the original local/API catalog. Existing
+product detail, notification, checkout and supplier callback identifiers are
+reused; prices, stock, promotions and VIP pricing are read dynamically. A return
+from package details remembers the browsing folder/page. Existing navigation
+and dashboard paths continue to work; stale/hidden folder links go to the root.
+Styled buttons use Telegram's supported custom emoji and styles; plain buttons
+are retried if rejected. The visible-folder order and membership are identical
+in preview and the published design, subject to customer-specific pricing and
+current availability.
+
+Hidden folders are excluded from browsing; this is not a product disable or
+revocation of old purchase links. The original availability controls still
+apply to product callbacks. New catalog records are included using their
+legacy category if present in the design, otherwise Uncategorized; removed
+catalog records disappear. Existing published assignments are not overridden
+by legacy category movement or renaming. Use Folder Management for design
+changes and publish again. The original layout remains available for rollback.
+
+The legacy category count/delete fix from the draft phase is unchanged.

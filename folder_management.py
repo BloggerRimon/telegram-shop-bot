@@ -1,8 +1,8 @@
-"""Admin-only catalog layout draft. No live catalog or checkout mutation.
+"""Draft and published catalog layout overlays; never modify product or checkout records.
 
-The draft stores folder metadata and canonical item identities only; live
-product records are always read for labels, prices, eligibility and stock.
-Customer layout/publishing are intentionally a separate phase.
+Publication is explicit, persistent and reversible. The same renderer powers
+admin preview and customer navigation; prices, stock and purchase eligibility
+come from the existing canonical catalog.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
 
 PREFIX = "fd:"
+LIVE_PREFIX = "fl:"
 SCHEMA = 1
 PAGE_SIZE = 10
 PREVIEW_SIZE = 24
@@ -175,11 +176,99 @@ def _reconcile(shop, draft, live):
     return draft
 
 
+def restore_published(value):
+    if not isinstance(value, dict) or value.get("schema") != SCHEMA:
+        return {}
+    release = value.get("release_id")
+    saved = restore(value.get("layout"))
+    if not isinstance(release, str) or not release or not saved:
+        return {}
+    return {"schema": SCHEMA, "release_id": release, "layout": saved}
+
+
+def active_layout(shop):
+    """None means the legacy customer menu; no implicit activation on upgrade."""
+    with shop.shop_order_lock:
+        published = restore_published(shop.folder_design_live)
+        if not published:
+            return None
+        return _reconcile(shop, published["layout"], live_layout(shop))
+
+
 def layout(shop):
     with shop.shop_order_lock:
         live = live_layout(shop)
         saved = restore(shop.folder_design_draft)
-        return _reconcile(shop, saved or _new_draft(live), live)
+        return _reconcile(shop, saved or active_layout(shop) or _new_draft(live), live)
+
+
+def release_fingerprint(shop, draft=None):
+    # A confirmation expires on layout/catalog change, not ordinary price or
+    # stock updates. Include the active release so old confirmations cannot
+    # revert a later release accidentally.
+    with shop.shop_order_lock:
+        d = draft if draft is not None else layout(shop)
+        return signature({"draft": d, "legacy": live_layout(shop),
+                          "published": shop.folder_design_live})[:24]
+
+
+def _validate_release(shop, draft):
+    root = shop.DEFAULT_CATEGORY_ID
+    order = draft["folder_order"]
+    if len(order) != len(set(order)) or set(order) != set(draft["folders"]):
+        raise DraftError("Folder order is invalid. Review the draft again.")
+    if set(draft["lists"]) != {root, *order}:
+        raise DraftError("Folder assignments are invalid. Review the draft again.")
+    assigned = [i for items in draft["lists"].values() for i in items]
+    expected = {i for items in live_layout(shop)["lists"].values() for i in items}
+    if len(assigned) != len(set(assigned)) or set(assigned) != expected:
+        raise DraftError("Product assignments changed. Review the draft again.")
+    enabled = {item for item in expected if (_item_info(shop, item) or {}).get("enabled")}
+    exposed = set(draft["lists"][root]) | {item for cid in order if draft["folders"][cid]["visible"] for item in draft["lists"][cid]}
+    if enabled and not enabled.intersection(exposed):
+        raise DraftError("All available products would be hidden. Keep a populated folder visible or move products to Uncategorized.")
+
+
+def _change_release(shop, fingerprint, *, revert=False):
+    # Same lock ordering as existing strict persistence: wallet/state-write
+    # lock, then shop-order lock. No checkout/stock/payment field is modified.
+    with shop.topup_credit_lock, shop.shop_order_lock:
+        d = layout(shop)
+        if release_fingerprint(shop, d) != fingerprint:
+            raise DraftError("Catalog or draft changed. Review and confirm again.")
+        if revert and not shop.folder_design_live:
+            raise DraftError("The original design is already live.")
+        if not revert:
+            _validate_release(shop, d)
+        old_draft = copy.deepcopy(shop.folder_design_draft)
+        old_release = copy.deepcopy(shop.folder_design_live)
+        d["revision"] += 1
+        d["base_signature"] = signature(live_layout(shop))
+        replacement = {} if revert else {
+            "schema": SCHEMA, "release_id": secrets.token_hex(12),
+            "layout": copy.deepcopy(d),
+        }
+        shop.folder_design_draft.clear()
+        shop.folder_design_draft.update(copy.deepcopy(d))
+        shop.folder_design_live.clear()
+        shop.folder_design_live.update(replacement)
+        try:
+            shop.save_bot_state_strict()
+        except Exception as exc:
+            shop.folder_design_draft.clear()
+            shop.folder_design_draft.update(old_draft)
+            shop.folder_design_live.clear()
+            shop.folder_design_live.update(old_release)
+            print(f"Folder design release save failed: {type(exc).__name__}")
+            raise DraftError("Could not confirm the design save. Previous in-memory design restored; please retry.") from exc
+
+
+def publish(shop, fingerprint):
+    _change_release(shop, fingerprint)
+
+
+def revert_to_legacy(shop, fingerprint):
+    _change_release(shop, fingerprint, revert=True)
 
 
 def _persist(shop, replacement):
@@ -314,7 +403,8 @@ def reset_draft(shop, expected_revision):
     old = layout(shop)
     if old["revision"] != expected_revision:
         raise DraftError("The draft has changed. Confirm again.")
-    fresh = _new_draft(live_layout(shop))
+    fresh = active_layout(shop) or _new_draft(live_layout(shop))
+    fresh["base_signature"] = signature(live_layout(shop))
     # Keep revisions monotonic even after reset, invalidating old confirmations.
     fresh["revision"] = old["revision"] + 1
     _persist(shop, fresh)
@@ -365,22 +455,51 @@ def _nav(action, page, pages, *args):
 def home(shop):
     draft = layout(shop)
     root = shop.DEFAULT_CATEGORY_ID
+    active = active_layout(shop)
     dirty = "Saved draft" if shop.folder_design_draft else "Not edited yet"
+    if active and signature({k: draft[k] for k in ("folders", "folder_order", "lists")}) == signature({k: active[k] for k in ("folders", "folder_order", "lists")}):
+        dirty = "Draft matches published design"
     if draft["base_signature"] != signature(live_layout(shop)):
         dirty += "\n⚠️ Live catalog layout changed; review before publishing."
+    live_status = "New folder design" if active else "Original design"
     text = ("🗂 <b>FOLDER MANAGEMENT</b>\n\n"
-            f"{dirty}\nFolders: <b>{len(draft['folder_order'])}</b>\n"
+            f"Live: <b>{live_status}</b>\n{dirty}\nFolders: <b>{len(draft['folder_order'])}</b>\n"
             f"Products: <b>{sum(map(len, draft['lists'].values()))}</b>\n"
             f"Uncategorized: <b>{len(draft['lists'][root])}</b>\n\n"
-            "Edits are saved as a draft. The live customer menu is unchanged.")
-    return text, markup([
+            "Draft edits do not affect customers until you publish.")
+    rows = [
         [button("➕ Create Folder", "create")],
         [button("📂 Manage Folders", "folders", 0), button("↕ Reorder Folders", "positions", 0)],
         [button("📦 Uncategorized Products", "products", token(root), 0)],
         [button("👁 Preview Customer Menu", "preview", 0)],
+        [button("✅ Publish New Design", "publish")],
         [button("↩ Reset Draft", "reset")],
-        [button("⬅ Categories (legacy)", "legacy")],
-    ])
+    ]
+    if active:
+        rows.append([button("↩ Restore Original Design", "revert")])
+    rows.append([button("⬅ Categories (legacy)", "legacy")])
+    return text, markup(rows)
+
+
+def release_panel(shop, d, nonce, *, revert=False):
+    if revert:
+        return ("↩ <b>RESTORE ORIGINAL DESIGN?</b>\n\n"
+                "Customers will see the original catalog layout again. Your draft, products, stock and orders remain intact.",
+                markup([[button("✅ Confirm Restore", "releaseyes", nonce)], [button("⬅ Cancel", "home")]]))
+    root = shop.DEFAULT_CATEGORY_ID
+    visible = [cid for cid in d["folder_order"] if d["folders"][cid]["visible"]]
+    hidden = [cid for cid in d["folder_order"] if not d["folders"][cid]["visible"]]
+    hidden_products = sum(len(d["lists"][cid]) for cid in hidden)
+    text = ("✅ <b>PUBLISH NEW DESIGN?</b>\n\n"
+            f"Visible folders: {len(visible)}\nHidden folders: {len(hidden)} ({hidden_products} configured products)\n"
+            f"Uncategorized products: {len(d['lists'][root])}\n"
+            f"Total configured products: {sum(map(len, d['lists'].values()))}\n\n"
+            "Customers will see the draft layout. Prices, stock, product IDs, payments and orders stay unchanged. "
+            "Disabled products stay unavailable. Hidden folders are removed from browsing, not from existing orders or direct product links.")
+    if d["base_signature"] != signature(live_layout(shop)):
+        text += "\n\n⚠️ Original layout changed since draft creation. This publishes the current reconciled draft, not the original category positions."
+    return text, markup([[button("✅ Confirm Publish", "releaseyes", nonce)],
+                        [button("👁 Review Preview", "preview", 0)], [button("⬅ Cancel", "home")]])
 
 
 def folders_panel(shop, draft, page, reorder=False):
@@ -508,64 +627,160 @@ def selection_panel(shop, d, session):
             "Selections are kept across pages. Only Save changes the draft."), markup(rows)
 
 
-def _plain_preview_button(shop, record, label, data):
-    icon = shop._category_normal_icon_text(record)
-    return InlineKeyboardButton(short(f"{icon} {label}", 32), callback_data=data)
+_COPY = {
+    "en": ("Products", "Choose a product folder:", "Uncategorized Products", "No packages available."),
+    "es": ("Productos", "Elige una carpeta de productos:", "Productos sin categoría", "No hay paquetes disponibles."),
+    "ru": ("Товары", "Выберите папку товаров:", "Товары без категории", "Нет доступных пакетов."),
+    "tr": ("Ürünler", "Bir ürün klasörü seçin:", "Kategorisiz ürünler", "Kullanılabilir paket yok."),
+    "fr": ("Produits", "Choisissez un dossier de produits :", "Produits sans catégorie", "Aucun forfait disponible."),
+    "de": ("Produkte", "Wähle einen Produktordner:", "Produkte ohne Kategorie", "Keine Pakete verfügbar."),
+}
+
+
+def _copy(shop, uid):
+    return _COPY.get(shop.get_user_language(uid), _COPY["en"])
+
+
+def _design_button(shop, label, data, styled, style=None, icon=None):
+    return shop.make_styled_inline_button(label, callback_data=data,
+        style=style if styled else None, icon_custom_emoji_id=icon if styled else None)
+
+
+def _route(preview, action, *args):
+    if preview:
+        action = {"root": "preview", "folder": "previewfolder", "package": "previewitem", "home": "home"}[action]
+    return (PREFIX if preview else LIVE_PREFIX) + ":".join([action, *map(str, args)])
+
+
+def _design_nav(shop, uid, preview, action, page, pages, *args):
+    if pages <= 1:
+        return []
+    row = []
+    if page:
+        row.append(InlineKeyboardButton(f"⬅ {shop.t(uid, 'previous')}", callback_data=_route(preview, action, *args, page-1)))
+    row.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data=PREFIX+"noop" if preview else "noop"))
+    if page+1 < pages:
+        row.append(InlineKeyboardButton(f"{shop.t(uid, 'next')} ➡", callback_data=_route(preview, action, *args, page+1)))
+    return [row]
+
+
+def _visible_folder_ids(d):
+    return [cid for cid in d["folder_order"] if d["folders"][cid]["visible"]]
+
+
+def _visible_packages(shop, d, uid, cid, styled=True):
+    result = []
+    for item in d["lists"].get(cid, []):
+        row = shop.configured_product_button_row(item, uid, styled=styled)
+        if row:
+            result.append((item, row[0]))
+    return result
+
+
+def _package_button(shop, item, original, uid, preview, styled):
+    info = _item_info(shop, item)
+    fields = original.to_dict()
+    label = original.text
+    # The original local renderer truncates an entire label; retain price/stock
+    # for long product names with the existing pricing/notification logic.
+    if info and item.startswith("product:"):
+        pid = info["identity"]
+        record = info["record"]
+        name = shop.localized_product_name(record, uid)
+        duration = shop.format_duration_text(record.get("month", ""))
+        price = shop.format_product_price_for_user(pid, uid)
+        stock = shop.get_display_stock(pid)
+        stock_label = f"🔔 {shop.t(uid, 'notify')}" if stock <= 0 else f"📦 {stock} {shop.t(uid, 'pcs')}"
+        suffix = f" - {price} | {stock_label}"
+        prefix = "" if styled and fields.get("icon_custom_emoji_id") else shop._normal_icon_text(record) + " "
+        name = f"{name} {duration}".strip()
+        label = prefix + short(name, max(8, 60-len(prefix)-len(suffix))) + suffix
+    elif not styled and fields.get("icon_custom_emoji_id") and info:
+        label = shop._normal_icon_text(info["record"]) + " " + label
+    data = _route(True, "package") if preview else original.callback_data
+    return _design_button(shop, label, data, styled, fields.get("style"), fields.get("icon_custom_emoji_id"))
+
+
+def design_panel(shop, d, user_id, category_id=None, page=0, *, preview=False, styled=True):
+    """One layout for draft preview and live browsing, with safe fallback icons."""
+    title, choose_folder, uncategorized, empty = _copy(shop, user_id)
+    root = shop.DEFAULT_CATEGORY_ID
+    visible_folders = _visible_folder_ids(d)
+    if category_id not in {root, *visible_folders}:
+        category_id = None
+    rows = []
+    if category_id is None:
+        page, pages, batch = _page(visible_folders, page, PREVIEW_SIZE)
+        buttons = []
+        for cid in batch:
+            f = d["folders"][cid]
+            packages = _visible_packages(shop, d, user_id, cid, True)
+            statuses = [b.to_dict().get("style") for _, b in packages]
+            style = "danger" if statuses and all(v == "danger" for v in statuses) else None
+            custom = shop._category_custom_emoji_id(f) if styled else None
+            prefix = "" if custom else shop._category_normal_icon_text(f) + " "
+            label = prefix + short(f["name"], max(8, 25-len(prefix)))
+            buttons.append(_design_button(shop, label, _route(preview, "folder", token(cid), 0), styled, style, custom))
+        rows = [buttons[i:i+3] for i in range(0, len(buttons), 3)]
+        if _visible_packages(shop, d, user_id, root):
+            rows.append([_design_button(shop, f"📦 {uncategorized}", _route(preview, "folder", token(root), 0), styled, "primary")])
+        rows += _design_nav(shop, user_id, preview, "root", page, pages)
+        end_data = _route(True, "home") if preview else "user_back_to_dashboard"
+        end_label = "⬅ Folder Management" if preview else f"🏠 {shop.t(user_id, 'back_to_menu')}"
+        rows.append([_design_button(shop, end_label, end_data, styled, None if preview else "danger")])
+        text = f"🛍 <b>{escape(title.upper() if preview else title)}{' — DRAFT PREVIEW' if preview else ''}</b>\n\n{escape(choose_folder)}"
+        if not visible_folders and not _visible_packages(shop, d, user_id, root):
+            text += f"\n{escape(empty)}"
+        if preview:
+            text += "\nPreview only; customers still see the currently published shop."
+        else:
+            flash = shop.render_flash_deal_banner(user_id)
+            if flash:
+                text = flash + "\n\n" + text
+    else:
+        packets = _visible_packages(shop, d, user_id, category_id, styled)
+        page, pages, batch = _page(packets, page, PACKAGE_SIZE)
+        for item, original in batch:
+            rows.append([_package_button(shop, item, original, user_id, preview, styled)])
+        rows += _design_nav(shop, user_id, preview, "folder", page, pages, token(category_id))
+        origin = visible_folders.index(category_id)//PREVIEW_SIZE if category_id in visible_folders else 0
+        rows.append([_design_button(shop, f"⬅ {title}", _route(preview, "root", origin), styled, "primary")])
+        if not preview:
+            rows.append([_design_button(shop, f"🏠 {shop.t(user_id, 'back_to_menu')}", "user_back_to_dashboard", styled, "danger")])
+        folder_name = uncategorized if category_id == root else d["folders"][category_id]["name"]
+        icon = "📦" if category_id == root else shop._category_normal_icon_text(d["folders"][category_id])
+        text = f"{escape(icon)} <b>{escape(folder_name)}</b>\n\n"
+        if preview:
+            text += f"{len(packets)} visible packages. Prices and stock reflect current product records.\nPreview only; purchasing is disabled."
+        else:
+            text += escape(shop.t(user_id, 'tap_product') if packets else empty)
+    return text, markup(rows)
 
 
 def preview_root(shop, d, user_id, page, custom=True):
-    ids = [cid for cid in d["folder_order"] if d["folders"][cid]["visible"]]
-    page, pages, batch = _page(ids, page, PREVIEW_SIZE)
-    buttons = []
-    for cid in batch:
-        f = d["folders"][cid]
-        data = button("Folder", "previewfolder", token(cid), 0).callback_data
-        # Existing rendering determines availability. No stock is copied.
-        package_rows = [shop.configured_product_button_row(i, user_id) for i in d["lists"][cid]]
-        statuses = [r[0].to_dict().get("style") for r in package_rows if r]
-        style = "danger" if statuses and all(s == "danger" for s in statuses) else None
-        name = short(f["name"], 23)
-        if custom:
-            buttons.append(shop.make_category_inline_button(f, name, data, style=style))
-        else:
-            buttons.append(_plain_preview_button(shop, f, name, data))
-    rows = [buttons[i:i+3] for i in range(0, len(buttons), 3)]
-    root = shop.DEFAULT_CATEGORY_ID
-    if d["lists"][root]:
-        rows.append([button("📦 Uncategorized Products", "previewfolder", token(root), 0)])
-    rows += _nav("preview", page, pages)
-    rows += [[button("⬅ Folder Management", "home")]]
-    return ("🛍 <b>PRODUCTS — DRAFT PREVIEW</b>\n\n"
-            "Choose a folder. Preview only; customers still see the current shop."), markup(rows)
+    return design_panel(shop, d, user_id, page=page, preview=True, styled=custom)
 
 
 def preview_folder(shop, d, user_id, cid, page, custom=True):
-    items = []
-    for item in d["lists"][cid]:
-        row = shop.configured_product_button_row(item, user_id, styled=custom)
-        if row:
-            items.append((item, row[0]))
-    page, pages, batch = _page(items, page, PACKAGE_SIZE)
-    rows = []
-    for item, b in batch:
-        fields = b.to_dict()
-        if custom:
-            replacement = shop.make_styled_inline_button(
-                b.text, callback_data=PREFIX+"previewitem", style=fields.get("style"),
-                icon_custom_emoji_id=fields.get("icon_custom_emoji_id"))
-        else:
-            info = _item_info(shop, item)
-            prefix = shop._normal_icon_text(info["record"]) if info and fields.get("icon_custom_emoji_id") else ""
-            replacement = button(f"{prefix} {b.text}".strip(), "previewitem")
-        rows.append([replacement])
-    rows += _nav("previewfolder", page, pages, token(cid))
-    visible_folders = [key for key in d["folder_order"] if d["folders"][key]["visible"]]
-    origin = visible_folders.index(cid) // PREVIEW_SIZE if cid in visible_folders else 0
-    rows.append([button("⬅ Products", "preview", origin)])
-    text = (f"🛍 <b>{escape(_folder_name(shop, d, cid))}</b>\n\n"
-            f"{len(items)} visible packages. Prices and stock reflect current product records.\n"
-            "Preview only; purchasing is disabled.")
-    return text, markup(rows)
+    return design_panel(shop, d, user_id, cid, page, preview=True, styled=custom)
+
+
+def resolve_live_route(shop, data):
+    """Resolve only current visible folder tokens; stale buttons return to root."""
+    d = active_layout(shop)
+    if not d:
+        return None, 0
+    try:
+        action, *args = data[len(LIVE_PREFIX):].split(":")
+        if action == "root" and len(args) == 1:
+            return None, max(0, int(args[0]))
+        if action == "folder" and len(args) == 2:
+            cid = _folder_id(shop, d, args[0])
+            if cid == shop.DEFAULT_CATEGORY_ID or cid in _visible_folder_ids(d):
+                return cid, max(0, int(args[1]))
+    except (ValueError, TypeError):
+        pass
+    return None, 0
 
 
 def _authorized(shop, update):
@@ -641,6 +856,8 @@ async def callback(shop, update, context):
     try:
         # Navigation explicitly clears a pending prompt, but retains an active
         # bulk selection only while its nonce-bound controls are being used.
+        if action != "releaseyes":
+            _temp(shop, uid).pop("folder_release", None)
         if action not in {"select", "selectpage", "search", "clearsearch", "save"}:
             _temp(shop, uid).pop("folder_selection", None)
         _set_step(shop, uid)
@@ -655,8 +872,28 @@ async def callback(shop, update, context):
         elif action == "create":
             _set_step(shop, uid, "name")
             panel = _prompt("➕ <b>CREATE FOLDER</b>\n\nSend the folder name.")
+        elif action in {"publish", "revert"}:
+            revert = action == "revert"
+            if revert and not shop.folder_design_live:
+                raise DraftError("The original design is already live.")
+            if not revert:
+                _validate_release(shop, d)
+            nonce = secrets.token_hex(8)
+            _temp(shop, uid)["folder_release"] = {"nonce": nonce, "fingerprint": release_fingerprint(shop, d), "revert": revert}
+            panel = release_panel(shop, d, nonce, revert=revert)
+        elif action == "releaseyes":
+            pending = _temp(shop, uid).pop("folder_release", None)
+            if not pending or pending["nonce"] != args[0]:
+                raise DraftError("Confirmation expired. Review and confirm again.")
+            revert = pending["revert"]
+            if revert:
+                revert_to_legacy(shop, pending["fingerprint"])
+            else:
+                publish(shop, pending["fingerprint"])
+            txt, kb = home(shop)
+            panel = ("✅ Original design restored.\n\n" + txt if revert else "✅ New customer design published.\n\n" + txt, kb)
         elif action == "reset":
-            panel = ("↩ <b>RESET DRAFT?</b>\n\nDiscard draft edits and reload the current live layout. Live products are not changed.",
+            panel = ("↩ <b>RESET DRAFT?</b>\n\nDiscard draft edits and reload the currently published layout. Live products are not changed.",
                      markup([[button("✅ Reset Draft", "resetyes", d["revision"])], [button("⬅ Cancel", "home")]]))
         elif action == "resetyes":
             reset_draft(shop, int(args[0]))

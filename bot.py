@@ -608,6 +608,7 @@ used_txids = set()
 admin_temp = {}
 # Isolated layout draft: no product records, inventory, or financial state.
 folder_design_draft = {}
+folder_design_live = {}
 next_product_number = len(PRODUCTS) + 1
 
 global_order_id = 1
@@ -674,6 +675,7 @@ def build_state_snapshot():
         shop_order_snapshot = list(shop_order)
         api_product_mappings_snapshot = _json_safe(api_product_mappings)
         folder_design_draft_snapshot = _json_safe(folder_design_draft)
+        folder_design_live_snapshot = _json_safe(folder_design_live)
 
     state = {
         "user_wallet": user_wallet,
@@ -692,6 +694,7 @@ def build_state_snapshot():
         "shop_order": shop_order_snapshot,
         "api_product_mappings": api_product_mappings_snapshot,
         "folder_design_draft": folder_design_draft_snapshot,
+        "folder_design_live": folder_design_live_snapshot,
         "seller_api_clients": {
             str(client_id): {
                 "name": str(client.get("name") or client_id),
@@ -750,6 +753,8 @@ def apply_loaded_state(data: dict):
     data = _restore_datetime(data or {})
     folder_design_draft.clear()
     folder_design_draft.update(folder_management.restore(data.get("folder_design_draft")))
+    folder_design_live.clear()
+    folder_design_live.update(folder_management.restore_published(data.get("folder_design_live")))
     referral_records.clear()
     referral_records.update(data.get("referral_records") or {})
     referral_sync_needed.set()
@@ -13532,7 +13537,17 @@ async def send_shop_cards_message(
     # category hierarchy. `reset` remains accepted for callers added in Phase 15.
     normalize_categories()
     viewer_id = getattr(getattr(source, "from_user", None), "id", None)
-    if category_id is None or category_id == DEFAULT_CATEGORY_ID:
+    published = folder_management.active_layout(sys.modules[__name__])
+    if published is not None:
+        # This read-only overlay never changes product IDs or purchase routes.
+        if category_id != DEFAULT_CATEGORY_ID and category_id not in folder_management._visible_folder_ids(published):
+            category_id = None
+        chat_id = getattr(getattr(source, "message", source), "chat_id", None)
+        navigation = _storefront_context(viewer_id, reset=reset, chat_id=chat_id)
+        navigation["folder_design_location"] = (category_id, page)
+        text, keyboard = folder_management.design_panel(sys.modules[__name__], published, viewer_id, category_id, page)
+        _, fallback_keyboard = folder_management.design_panel(sys.modules[__name__], published, viewer_id, category_id, page, styled=False)
+    elif category_id is None or category_id == DEFAULT_CATEGORY_ID:
         text = render_shop_menu_text(viewer_id)
         keyboard = shop_categories_keyboard(viewer_id, page=page)
         fallback_keyboard = shop_categories_keyboard(viewer_id, styled=False, page=page)
@@ -23527,9 +23542,22 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_shop_cards_message(query, from_callback=True)
         return
 
+    if data.startswith(folder_management.LIVE_PREFIX):
+        if not await ensure_channel_access(update, context):
+            return
+        cid, page = folder_management.resolve_live_route(sys.modules[__name__], data)
+        user_state[user_id] = {"step": "shop"}
+        await send_shop_cards_message(query, from_callback=True, category_id=cid, page=page)
+        return
+
     if data == "back_shop_cards":
         user_state[user_id] = {"step": "shop"}
-        await send_shop_cards_message(query, from_callback=True)
+        if folder_design_live:
+            nav = _storefront_context(user_id, chat_id=store_chat_id)
+            cid, page = nav.get("folder_design_location", (None, 0))
+            await send_shop_cards_message(query, from_callback=True, category_id=cid, page=page)
+        else:
+            await send_shop_cards_message(query, from_callback=True)
         return
 
     if data.startswith("shop_page_"):
@@ -24309,6 +24337,7 @@ async def handle_callback_persistent(update: Update, context: ContextTypes.DEFAU
         pure_store_navigation = (
             callback_data.startswith((
                 "sf_", "shop_category_", "shop_page_", "shop_catpage_", "api_shop_view_", "shop_buy_",
+                folder_management.LIVE_PREFIX,
             ))
             or callback_data in {"noop", "back_shop_cards", "user_dashboard_shop"}
         )
