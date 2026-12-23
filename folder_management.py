@@ -1,0 +1,826 @@
+"""Admin-only catalog layout draft. No live catalog or checkout mutation.
+
+The draft stores folder metadata and canonical item identities only; live
+product records are always read for labels, prices, eligibility and stock.
+Customer layout/publishing are intentionally a separate phase.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import secrets
+from html import escape
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TelegramError
+
+PREFIX = "fd:"
+SCHEMA = 1
+PAGE_SIZE = 10
+PREVIEW_SIZE = 24
+PACKAGE_SIZE = 15
+NAV_LABELS = {
+    "📦 Products", "📥 Stock", "🗂 Categories", "🎟 Promo Admin", "📦 Orders Admin",
+    "💳 Deposits Admin", "👤 Users Admin", "💰 User Balance", "🔔 Notify Requests",
+    "👑 Gold VIP", "⚡ Flash Deal", "👥 User Details", "📊 Analytics",
+    "📊 Sales Reports", "🎨 Dashboard Emojis", "🔌 Seller APIs", "🔌 Seller API",
+    "📢 Broadcast", "🚪 Exit Admin",
+}
+
+
+class DraftError(ValueError):
+    pass
+
+
+def token(value):
+    return hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
+
+
+def short(value, limit=60):
+    text = str(value)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def button(label, action, *parts):
+    data = PREFIX + ":".join([action, *map(str, parts)])
+    if len(data.encode("utf-8")) > 64:
+        raise DraftError("Button data is too long.")
+    return InlineKeyboardButton(short(label), callback_data=data)
+
+
+def markup(rows):
+    return InlineKeyboardMarkup(rows)
+
+
+def _folder(shop, record):
+    result = {
+        "name": str(record.get("name") or "Folder")[:60],
+        "icon": shop._category_normal_icon_text(record),
+        "visible": bool(record.get("visible", True)),
+    }
+    custom = shop._category_custom_emoji_id(record)
+    if custom:
+        result["icon_custom_emoji_id"] = custom
+    return result
+
+
+def live_layout(shop):
+    """Read the existing canonical order without modifying it."""
+    root = shop.DEFAULT_CATEGORY_ID
+    with shop.shop_order_lock:
+        folders = {}
+        order = []
+        lists = {root: []}
+        items = shop.configured_shop_order_items()
+        for item in items:
+            if item.startswith("category:"):
+                cid = item.split(":", 1)[1]
+                if cid == root or cid not in shop.CATEGORIES or cid in folders:
+                    continue
+                folders[cid] = _folder(shop, shop.CATEGORIES[cid])
+                order.append(cid)
+                lists[cid] = []
+        for item in items:
+            if item.startswith(("product:", "api_product:")):
+                info = shop.store_position_record(item)
+                if not info:
+                    continue
+                cid = info.get("category_id")
+                lists[cid if cid in lists else root].append(item)
+        return {"folders": folders, "folder_order": order, "lists": lists}
+
+
+def signature(live):
+    # Excludes stock/price/credentials: those are dynamic, not layout changes.
+    raw = json.dumps(live, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _new_draft(live):
+    return {**copy.deepcopy(live), "schema": SCHEMA, "revision": 0,
+            "base_signature": signature(live), "removed_folders": []}
+
+
+def restore(value):
+    """Accept only a structurally valid v1 layout; never import product records."""
+    if not isinstance(value, dict) or not value:
+        return {}
+    if value.get("schema") != SCHEMA:
+        return {}
+    if not isinstance(value.get("folders"), dict) or not isinstance(value.get("lists"), dict):
+        return {}
+    folders = {}
+    for cid, info in value["folders"].items():
+        if not isinstance(cid, str) or not isinstance(info, dict):
+            continue
+        name = str(info.get("name") or "").strip()[:60]
+        if not name:
+            continue
+        folder = {"name": name, "icon": str(info.get("icon") or "📁")[:32],
+                  "visible": bool(info.get("visible", True))}
+        custom = str(info.get("icon_custom_emoji_id") or "")
+        if custom and custom.isdigit():
+            folder["icon_custom_emoji_id"] = custom
+        folders[cid] = folder
+    order = []
+    for cid in value.get("folder_order", []) if isinstance(value.get("folder_order"), list) else []:
+        if isinstance(cid, str) and cid in folders and cid not in order:
+            order.append(cid)
+    order.extend(cid for cid in folders if cid not in order)
+    lists = {}
+    for cid, items in value["lists"].items():
+        if not isinstance(cid, str) or not isinstance(items, list):
+            continue
+        lists[cid] = [i for i in items if isinstance(i, str) and i.startswith(("product:", "api_product:"))]
+    try:
+        revision = max(0, int(value.get("revision", 0)))
+    except (ValueError, TypeError):
+        revision = 0
+    removed = value.get("removed_folders", [])
+    return {"schema": SCHEMA, "revision": revision, "folders": folders,
+            "folder_order": order, "lists": lists,
+            "removed_folders": [x for x in removed if isinstance(x, str)] if isinstance(removed, list) else [],
+            "base_signature": str(value.get("base_signature") or "")}
+
+
+def _reconcile(shop, draft, live):
+    """Project current identities into the draft, preserving explicit changes."""
+    root = shop.DEFAULT_CATEGORY_ID
+    folders = draft["folders"]
+    folders.pop(root, None)
+    draft["folder_order"] = [cid for cid in draft["folder_order"] if cid in folders]
+    for cid in live["folder_order"]:
+        if cid not in folders and cid not in draft["removed_folders"]:
+            folders[cid] = copy.deepcopy(live["folders"][cid])
+            draft["folder_order"].append(cid)
+    valid_lists = [root, *draft["folder_order"]]
+    live_ids = {item for items in live["lists"].values() for item in items}
+    seen = set()
+    result = {cid: [] for cid in valid_lists}
+    # Existing draft membership/order is authoritative; deleted items disappear.
+    for cid in valid_lists:
+        for item in draft["lists"].get(cid, []):
+            if item in live_ids and item not in seen:
+                result[cid].append(item)
+                seen.add(item)
+    # New catalog records appear in their current category, or Uncategorized.
+    for cid, items in live["lists"].items():
+        dest = cid if cid in result else root
+        for item in items:
+            if item not in seen:
+                result[dest].append(item)
+                seen.add(item)
+    draft["lists"] = result
+    return draft
+
+
+def layout(shop):
+    with shop.shop_order_lock:
+        live = live_layout(shop)
+        saved = restore(shop.folder_design_draft)
+        return _reconcile(shop, saved or _new_draft(live), live)
+
+
+def _persist(shop, replacement):
+    """Persist immediately; a failed database/file write is not reported as saved."""
+    with shop.shop_order_lock:
+        previous = copy.deepcopy(shop.folder_design_draft)
+        shop.folder_design_draft.clear()
+        shop.folder_design_draft.update(copy.deepcopy(replacement))
+    try:
+        shop.save_bot_state_strict()
+    except Exception as exc:
+        with shop.shop_order_lock:
+            shop.folder_design_draft.clear()
+            shop.folder_design_draft.update(previous)
+        print(f"Folder draft save failed: {type(exc).__name__}")
+        raise DraftError("Could not confirm the draft save. The in-memory draft was restored; please retry.") from exc
+
+
+def mutate(shop, operation, expected_revision=None):
+    with shop.shop_order_lock:
+        draft = layout(shop)
+        if expected_revision is not None and draft["revision"] != expected_revision:
+            raise DraftError("The draft has changed. Open this action again.")
+        result = operation(draft)
+        draft["revision"] += 1
+    # Do not hold shop_order_lock while taking the bot's persistence lock.
+    _persist(shop, draft)
+    return result
+
+
+def _validate_name(draft, name, skip=None):
+    name = str(name or "").strip()
+    if not 1 <= len(name) <= 60 or any(ord(c) < 32 for c in name):
+        raise DraftError("Send a folder name between 1 and 60 characters on one line.")
+    if any(cid != skip and f["name"].casefold() == name.casefold()
+           for cid, f in draft["folders"].items()):
+        raise DraftError("A folder with this name already exists.")
+    return name
+
+
+def create_folder(shop, name, icon, custom_id=None):
+    def op(draft):
+        clean = _validate_name(draft, name)
+        cid = "catdraft_" + secrets.token_hex(8)
+        while cid in draft["folders"] or cid in shop.CATEGORIES:
+            cid = "catdraft_" + secrets.token_hex(8)
+        record = {"name": clean, "icon": icon, "visible": True}
+        if custom_id:
+            record["icon_custom_emoji_id"] = str(custom_id)
+        draft["folders"][cid] = record
+        draft["folder_order"].append(cid)
+        draft["lists"][cid] = []
+        return cid
+    return mutate(shop, op)
+
+
+def edit_folder(shop, cid, **changes):
+    def op(draft):
+        f = draft["folders"].get(cid)
+        if not f:
+            raise DraftError("Folder not found.")
+        if "name" in changes:
+            f["name"] = _validate_name(draft, changes["name"], skip=cid)
+        if "icon" in changes:
+            f["icon"] = changes["icon"]
+            if changes.get("icon_custom_emoji_id"):
+                f["icon_custom_emoji_id"] = str(changes["icon_custom_emoji_id"])
+            else:
+                f.pop("icon_custom_emoji_id", None)
+        if "visible" in changes:
+            f["visible"] = bool(changes["visible"])
+    mutate(shop, op)
+
+
+def move_products(shop, cid, selected, *, remove=False, expected_revision=None):
+    selected = set(selected)
+    root = shop.DEFAULT_CATEGORY_ID
+    def op(draft):
+        lists = draft["lists"]
+        if cid not in lists or (remove and cid == root):
+            raise DraftError("Folder not found.")
+        if not selected:
+            raise DraftError("Select at least one product first.")
+        eligible = set(lists[cid]) if remove else {
+            item for key, items in lists.items() if key != cid for item in items
+        }
+        if not selected <= eligible:
+            raise DraftError("Some selected products changed. Open the selection again.")
+        dest = root if remove else cid
+        ordered = [item for items in lists.values() for item in items if item in selected]
+        for key in lists:
+            lists[key] = [item for item in lists[key] if item not in selected]
+        lists[dest].extend(ordered)
+        return len(ordered)
+    return mutate(shop, op, expected_revision)
+
+
+def _move(sequence, value, position):
+    if value not in sequence or not 1 <= position <= len(sequence):
+        raise DraftError(f"Enter a position from 1 to {len(sequence)}.")
+    sequence.remove(value)
+    sequence.insert(position - 1, value)
+
+
+def move_folder(shop, cid, position):
+    mutate(shop, lambda d: _move(d["folder_order"], cid, position))
+
+
+def move_product(shop, cid, item, position):
+    def op(d):
+        if cid not in d["lists"]:
+            raise DraftError("Folder not found.")
+        _move(d["lists"][cid], item, position)
+    mutate(shop, op)
+
+
+def delete_folder(shop, cid, expected_revision=None):
+    def op(draft):
+        if cid not in draft["folders"]:
+            raise DraftError("Folder not found.")
+        items = draft["lists"].pop(cid, [])
+        draft["lists"][shop.DEFAULT_CATEGORY_ID].extend(items)
+        draft["folder_order"].remove(cid)
+        del draft["folders"][cid]
+        if cid not in draft["removed_folders"]:
+            draft["removed_folders"].append(cid)
+        return len(items)
+    return mutate(shop, op, expected_revision)
+
+
+def reset_draft(shop, expected_revision):
+    old = layout(shop)
+    if old["revision"] != expected_revision:
+        raise DraftError("The draft has changed. Confirm again.")
+    fresh = _new_draft(live_layout(shop))
+    # Keep revisions monotonic even after reset, invalidating old confirmations.
+    fresh["revision"] = old["revision"] + 1
+    _persist(shop, fresh)
+
+
+def _folder_name(shop, draft, cid):
+    return "Uncategorized" if cid == shop.DEFAULT_CATEGORY_ID else draft["folders"][cid]["name"]
+
+
+def _folder_id(shop, draft, key):
+    return next((cid for cid in draft["lists"] if token(cid) == key), None)
+
+
+def _item_id(items, key):
+    return next((item for item in items if token(item) == key), None)
+
+
+def _item_info(shop, item):
+    return shop.store_position_record(item)
+
+
+def _item_name(shop, item):
+    info = _item_info(shop, item)
+    return info["name"] if info else "Unavailable product"
+
+
+def _page(items, page, limit=PAGE_SIZE):
+    pages = max(1, (len(items) + limit - 1) // limit)
+    try:
+        page = max(0, min(int(page), pages - 1))
+    except (TypeError, ValueError):
+        page = 0
+    return page, pages, items[page * limit:(page + 1) * limit]
+
+
+def _nav(action, page, pages, *args):
+    if pages <= 1:
+        return []
+    row = []
+    if page:
+        row.append(button("⬅ Prev", action, *args, page - 1))
+    row.append(button(f"{page + 1}/{pages}", "noop"))
+    if page + 1 < pages:
+        row.append(button("Next ➡", action, *args, page + 1))
+    return [row]
+
+
+def home(shop):
+    draft = layout(shop)
+    root = shop.DEFAULT_CATEGORY_ID
+    dirty = "Saved draft" if shop.folder_design_draft else "Not edited yet"
+    if draft["base_signature"] != signature(live_layout(shop)):
+        dirty += "\n⚠️ Live catalog layout changed; review before publishing."
+    text = ("🗂 <b>FOLDER MANAGEMENT</b>\n\n"
+            f"{dirty}\nFolders: <b>{len(draft['folder_order'])}</b>\n"
+            f"Products: <b>{sum(map(len, draft['lists'].values()))}</b>\n"
+            f"Uncategorized: <b>{len(draft['lists'][root])}</b>\n\n"
+            "Edits are saved as a draft. The live customer menu is unchanged.")
+    return text, markup([
+        [button("➕ Create Folder", "create")],
+        [button("📂 Manage Folders", "folders", 0), button("↕ Reorder Folders", "positions", 0)],
+        [button("📦 Uncategorized Products", "products", token(root), 0)],
+        [button("👁 Preview Customer Menu", "preview", 0)],
+        [button("↩ Reset Draft", "reset")],
+        [button("⬅ Categories (legacy)", "legacy")],
+    ])
+
+
+def folders_panel(shop, draft, page, reorder=False):
+    action = "positions" if reorder else "folders"
+    page, pages, ids = _page(draft["folder_order"], page)
+    rows = []
+    for index, cid in enumerate(ids, page * PAGE_SIZE + 1):
+        f = draft["folders"][cid]
+        hidden = " · Hidden" if not f["visible"] else ""
+        label = f"{index}. {f['icon']} {f['name']} ({len(draft['lists'][cid])}){hidden}"
+        rows.append([button(label, "folderpos" if reorder else "manage", token(cid))])
+    rows += _nav(action, page, pages)
+    rows += [[button("➕ Create Folder", "create")], [button("⬅ Folder Management", "home")]]
+    return ("↕ <b>REORDER FOLDERS</b>" if reorder else "📂 <b>MANAGE FOLDERS</b>") + "\n\nSelect a folder.", markup(rows)
+
+
+def manage_panel(shop, d, cid):
+    f = d["folders"][cid]
+    items = d["lists"][cid]
+    local = sum(i.startswith("product:") for i in items)
+    text = (f"{escape(f['icon'])} <b>{escape(f['name'])}</b>\n\n"
+            f"Position: {d['folder_order'].index(cid) + 1}\n"
+            f"Products: {len(items)} ({local} local, {len(items)-local} API)\n"
+            f"Visibility: {'Visible' if f['visible'] else 'Hidden'}\n\nDraft only.")
+    key = token(cid)
+    return text, markup([
+        [button("✏ Rename", "rename", key), button("😀 Edit Emoji", "icon", key)],
+        [button("➕ Add Products", "add", key)],
+        [button("📋 View Products", "products", key, 0), button("➖ Remove Products", "remove", key)],
+        [button("↕ Reorder Products", "products", key, 0)],
+        [button("🔢 Change Folder Position", "folderpos", key)],
+        [button("🙈 Hide Folder" if f["visible"] else "👁 Show Folder", "visibility", key)],
+        [button("🗑 Delete Folder", "delete", key)],
+        [button("⬅ Folders", "folders", 0)],
+    ])
+
+
+def folder_position_panel(shop, d, cid):
+    order = d["folder_order"]
+    index = order.index(cid)
+    key = token(cid)
+    rows = []
+    if index:
+        rows.append([button("⬆ Move Up", "folderstep", key, -1)])
+    if index < len(order) - 1:
+        rows.append([button("⬇ Move Down", "folderstep", key, 1)])
+    rows += [[button("🔢 Move to Position", "folderexact", key)],
+             [button("⬅ Reorder Folders", "positions", 0), button("Manage Folder", "manage", key)]]
+    return (f"↕ <b>{escape(_folder_name(shop, d, cid))}</b>\n\n"
+            f"Position: {index + 1} / {len(order)}\nGrid order: left to right, then next row. Hidden folders are skipped in preview."), markup(rows)
+
+
+def products_panel(shop, d, cid, page):
+    key = token(cid)
+    items = d["lists"][cid]
+    page, pages, batch = _page(items, page)
+    rows = []
+    for index, item in enumerate(batch, page * PAGE_SIZE + 1):
+        info = _item_info(shop, item)
+        if not info:
+            continue
+        source = "API" if item.startswith("api_product:") else "Local"
+        status = "✅" if info["enabled"] else "⏸"
+        rows.append([button(f"{index}. {status} {info['name']} · {source}", "productpos", key, token(item))])
+    rows += _nav("products", page, pages, key)
+    if cid != shop.DEFAULT_CATEGORY_ID:
+        rows += [[button("➕ Add Products", "add", key), button("➖ Remove Products", "remove", key)],
+                 [button("⬅ Manage Folder", "manage", key)]]
+    else:
+        rows += [[button("⬅ Folder Management", "home")]]
+    return (f"📦 <b>{escape(_folder_name(shop, d, cid))}</b>\n\n"
+            f"{len(items)} configured products. Select a product to change its position."), markup(rows)
+
+
+def product_position_panel(shop, d, cid, item):
+    items = d["lists"][cid]
+    index = items.index(item)
+    key, ik = token(cid), token(item)
+    rows = []
+    if index:
+        rows.append([button("⬆ Move Up", "productstep", key, ik, -1)])
+    if index < len(items) - 1:
+        rows.append([button("⬇ Move Down", "productstep", key, ik, 1)])
+    rows += [[button("🔢 Move to Position", "productexact", key, ik)]]
+    if cid != shop.DEFAULT_CATEGORY_ID:
+        rows += [[button("➖ Move to Uncategorized", "productremove", key, ik, d["revision"])]]
+    rows += [[button("⬅ Products", "products", key, index // PAGE_SIZE)]]
+    return (f"📦 <b>{escape(_item_name(shop, item))}</b>\n\n"
+            f"Folder: {escape(_folder_name(shop, d, cid))}\n"
+            f"Position: {index + 1}/{len(items)}"), markup(rows)
+
+
+def _eligible(d, cid, mode):
+    if mode == "remove":
+        return list(d["lists"][cid])
+    return [item for key, items in d["lists"].items() if key != cid for item in items]
+
+
+def selection_panel(shop, d, session):
+    cid, mode = session["folder"], session["mode"]
+    choices = _eligible(d, cid, mode)
+    q = session.get("query", "").casefold()
+    if q:
+        choices = [i for i in choices if q in _item_name(shop, i).casefold()]
+    page, pages, batch = _page(choices, session.get("page", 0))
+    session["page"] = page
+    selected = set(session["selected"])
+    nonce = session["nonce"]
+    membership = {item: key for key, items in d["lists"].items() for item in items}
+    rows = []
+    for i in batch:
+        source = "API" if i.startswith("api_product:") else "Local"
+        origin = _folder_name(shop, d, membership[i])
+        rows.append([button(f"{'✅' if i in selected else '☐'} [{source}] "
+                            f"{short(_item_name(shop, i), 32)} · {short(origin, 16)}",
+                            "select", nonce, token(i))])
+    rows += _nav("selectpage", page, pages, nonce)
+    rows += [[button("🔎 Search", "search", nonce), button("Clear search", "clearsearch", nonce)],
+             [button(f"✅ Save Selected ({len(selected)})", "save", nonce)],
+             [button("⬅ Cancel", "manage", token(cid))]]
+    search = f"\nSearch: {escape(session['query'])}" if q else ""
+    return (f"{'➖ REMOVE FROM' if mode == 'remove' else '➕ ADD TO'} "
+            f"<b>{escape(_folder_name(shop, d, cid))}</b>\n\n"
+            f"Selected: <b>{len(selected)}</b> · Matching: {len(choices)}{search}\n"
+            "Selections are kept across pages. Only Save changes the draft."), markup(rows)
+
+
+def _plain_preview_button(shop, record, label, data):
+    icon = shop._category_normal_icon_text(record)
+    return InlineKeyboardButton(short(f"{icon} {label}", 32), callback_data=data)
+
+
+def preview_root(shop, d, user_id, page, custom=True):
+    ids = [cid for cid in d["folder_order"] if d["folders"][cid]["visible"]]
+    page, pages, batch = _page(ids, page, PREVIEW_SIZE)
+    buttons = []
+    for cid in batch:
+        f = d["folders"][cid]
+        data = button("Folder", "previewfolder", token(cid), 0).callback_data
+        # Existing rendering determines availability. No stock is copied.
+        package_rows = [shop.configured_product_button_row(i, user_id) for i in d["lists"][cid]]
+        statuses = [r[0].to_dict().get("style") for r in package_rows if r]
+        style = "danger" if statuses and all(s == "danger" for s in statuses) else None
+        name = short(f["name"], 23)
+        if custom:
+            buttons.append(shop.make_category_inline_button(f, name, data, style=style))
+        else:
+            buttons.append(_plain_preview_button(shop, f, name, data))
+    rows = [buttons[i:i+3] for i in range(0, len(buttons), 3)]
+    root = shop.DEFAULT_CATEGORY_ID
+    if d["lists"][root]:
+        rows.append([button("📦 Uncategorized Products", "previewfolder", token(root), 0)])
+    rows += _nav("preview", page, pages)
+    rows += [[button("⬅ Folder Management", "home")]]
+    return ("🛍 <b>PRODUCTS — DRAFT PREVIEW</b>\n\n"
+            "Choose a folder. Preview only; customers still see the current shop."), markup(rows)
+
+
+def preview_folder(shop, d, user_id, cid, page, custom=True):
+    items = []
+    for item in d["lists"][cid]:
+        row = shop.configured_product_button_row(item, user_id, styled=custom)
+        if row:
+            items.append((item, row[0]))
+    page, pages, batch = _page(items, page, PACKAGE_SIZE)
+    rows = []
+    for item, b in batch:
+        fields = b.to_dict()
+        if custom:
+            replacement = shop.make_styled_inline_button(
+                b.text, callback_data=PREFIX+"previewitem", style=fields.get("style"),
+                icon_custom_emoji_id=fields.get("icon_custom_emoji_id"))
+        else:
+            info = _item_info(shop, item)
+            prefix = shop._normal_icon_text(info["record"]) if info and fields.get("icon_custom_emoji_id") else ""
+            replacement = button(f"{prefix} {b.text}".strip(), "previewitem")
+        rows.append([replacement])
+    rows += _nav("previewfolder", page, pages, token(cid))
+    visible_folders = [key for key in d["folder_order"] if d["folders"][key]["visible"]]
+    origin = visible_folders.index(cid) // PREVIEW_SIZE if cid in visible_folders else 0
+    rows.append([button("⬅ Products", "preview", origin)])
+    text = (f"🛍 <b>{escape(_folder_name(shop, d, cid))}</b>\n\n"
+            f"{len(items)} visible packages. Prices and stock reflect current product records.\n"
+            "Preview only; purchasing is disabled.")
+    return text, markup(rows)
+
+
+def _authorized(shop, update):
+    user = getattr(update, "effective_user", None)
+    return bool(user and shop.private_customer_admin(update) and shop.user_mode.get(user.id) == "admin")
+
+
+def _temp(shop, uid):
+    return shop.admin_temp.setdefault(uid, {})
+
+
+def _set_step(shop, uid, step="home", **extra):
+    shop.user_state[uid] = {"step": "folderdraft_" + step, **extra}
+
+
+def _prompt(text, cancel_action="home", *parts):
+    return text, markup([[button("⬅ Cancel", cancel_action, *parts)]])
+
+
+async def _show(query, panel, fallback=None):
+    text, keyboard = panel
+    try:
+        await query.edit_message_text(text=text, reply_markup=keyboard, parse_mode="HTML")
+        return
+    except Exception as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+    if fallback:
+        text, keyboard = fallback
+        try:
+            await query.edit_message_text(text=text, reply_markup=keyboard, parse_mode="HTML")
+            return
+        except Exception as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+    await query.message.reply_text(text, reply_markup=keyboard, parse_mode="HTML")
+
+
+async def _reply(update, panel):
+    text, keyboard = panel
+    message = getattr(update, "effective_message", None) or update.message
+    await message.reply_text(text, reply_markup=keyboard, parse_mode="HTML")
+
+
+def _session(shop, uid, draft, nonce):
+    session = _temp(shop, uid).get("folder_selection")
+    if not session or session.get("nonce") != nonce or session.get("revision") != draft["revision"]:
+        raise DraftError("Selection expired or the draft changed. Open Add/Remove Products again.")
+    if session["folder"] not in draft["folders"]:
+        raise DraftError("Folder no longer exists.")
+    return session
+
+
+async def callback(shop, update, context):
+    query = update.callback_query
+    if not _authorized(shop, update):
+        try:
+            await query.answer("Admin access required.", show_alert=True)
+        except TelegramError:
+            pass
+        return
+    uid = update.effective_user.id
+    action, *args = str(query.data)[len(PREFIX):].split(":")
+    try:
+        await query.answer("Preview only." if action == "previewitem" else None)
+    except TelegramError:
+        pass
+    if action in {"noop", "previewitem"}:
+        return
+    d = layout(shop)
+    panel = None
+    fallback = None
+    try:
+        # Navigation explicitly clears a pending prompt, but retains an active
+        # bulk selection only while its nonce-bound controls are being used.
+        if action not in {"select", "selectpage", "search", "clearsearch", "save"}:
+            _temp(shop, uid).pop("folder_selection", None)
+        _set_step(shop, uid)
+        if action == "home":
+            panel = home(shop)
+        elif action == "legacy":
+            shop.reset_admin_temp(uid)
+            shop.user_state[uid] = {"step": "admin_categories"}
+            panel = (shop.render_admin_categories_text(), shop.admin_categories_keyboard())
+        elif action in {"folders", "positions"}:
+            panel = folders_panel(shop, d, args[0], action == "positions")
+        elif action == "create":
+            _set_step(shop, uid, "name")
+            panel = _prompt("➕ <b>CREATE FOLDER</b>\n\nSend the folder name.")
+        elif action == "reset":
+            panel = ("↩ <b>RESET DRAFT?</b>\n\nDiscard draft edits and reload the current live layout. Live products are not changed.",
+                     markup([[button("✅ Reset Draft", "resetyes", d["revision"])], [button("⬅ Cancel", "home")]]))
+        elif action == "resetyes":
+            reset_draft(shop, int(args[0]))
+            panel = home(shop)
+        elif action == "preview":
+            panel = preview_root(shop, d, uid, args[0])
+            fallback = preview_root(shop, d, uid, args[0], False)
+        elif action in {"select", "selectpage", "search", "clearsearch", "save"}:
+            session = _session(shop, uid, d, args[0])
+            cid = session["folder"]
+            if action == "select":
+                item = _item_id(_eligible(d, cid, session["mode"]), args[1])
+                if not item:
+                    raise DraftError("This product is no longer selectable.")
+                if item in session["selected"]:
+                    session["selected"].remove(item)
+                else:
+                    session["selected"].append(item)
+            elif action == "selectpage":
+                session["page"] = int(args[1])
+            elif action == "search":
+                _set_step(shop, uid, "search", nonce=session["nonce"])
+                panel = _prompt("🔎 Send a product name or keyword.", "selectpage", session["nonce"], session["page"])
+            elif action == "clearsearch":
+                session.update(query="", page=0)
+            elif action == "save":
+                count = move_products(shop, cid, session["selected"], remove=session["mode"] == "remove",
+                                      expected_revision=session["revision"])
+                _temp(shop, uid).pop("folder_selection", None)
+                txt, kb = manage_panel(shop, layout(shop), cid)
+                panel = (f"✅ Saved {count} product(s) to the draft.\n\n{txt}", kb)
+            if panel is None:
+                panel = selection_panel(shop, d, session)
+        else:
+            cid = _folder_id(shop, d, args[0]) if args else None
+            if cid is None:
+                raise DraftError("Folder not found. Open Folder Management again.")
+            root = shop.DEFAULT_CATEGORY_ID
+            if action not in {"products", "productpos", "productstep", "productexact", "previewfolder"} and cid == root:
+                raise DraftError("Uncategorized cannot be renamed or deleted.")
+            key = token(cid)
+            if action == "manage":
+                panel = manage_panel(shop, d, cid)
+            elif action in {"rename", "icon", "folderexact"}:
+                _set_step(shop, uid, action, folder=cid, revision=d["revision"])
+                prompt = {"rename": "Send the new folder name.", "icon": "Send one normal or Telegram custom emoji.",
+                          "folderexact": f"Send a position from 1 to {len(d['folder_order'])}."}[action]
+                panel = _prompt(escape(prompt), "manage", key)
+            elif action == "visibility":
+                edit_folder(shop, cid, visible=not d["folders"][cid]["visible"])
+                panel = manage_panel(shop, layout(shop), cid)
+            elif action == "folderpos":
+                panel = folder_position_panel(shop, d, cid)
+            elif action == "folderstep":
+                move_folder(shop, cid, d["folder_order"].index(cid) + 1 + int(args[1]))
+                panel = folder_position_panel(shop, layout(shop), cid)
+            elif action == "delete":
+                panel = (f"🗑 <b>DELETE DRAFT FOLDER?</b>\n\n{escape(_folder_name(shop,d,cid))}\n"
+                         f"{len(d['lists'][cid])} products will return to Uncategorized in the draft. No products will be deleted.",
+                         markup([[button("✅ Delete Folder", "deleteyes", key, d["revision"])],
+                                 [button("⬅ Cancel", "manage", key)]]))
+            elif action == "deleteyes":
+                count = delete_folder(shop, cid, int(args[1]))
+                txt, kb = folders_panel(shop, layout(shop), 0)
+                panel = (f"✅ Draft folder deleted; {count} product(s) moved to Uncategorized.\n\n{txt}", kb)
+            elif action in {"add", "remove"}:
+                session = {"folder": cid, "mode": action, "nonce": secrets.token_hex(5),
+                           "revision": d["revision"], "selected": [], "query": "", "page": 0}
+                _temp(shop, uid)["folder_selection"] = session
+                panel = selection_panel(shop, d, session)
+            elif action == "products":
+                panel = products_panel(shop, d, cid, args[1])
+            elif action == "previewfolder":
+                panel = preview_folder(shop, d, uid, cid, args[1])
+                fallback = preview_folder(shop, d, uid, cid, args[1], False)
+            elif action in {"productpos", "productstep", "productexact", "productremove"}:
+                item = _item_id(d["lists"][cid], args[1])
+                if not item:
+                    raise DraftError("Product not found in this folder.")
+                if action == "productpos":
+                    panel = product_position_panel(shop, d, cid, item)
+                elif action == "productstep":
+                    move_product(shop, cid, item, d["lists"][cid].index(item) + 1 + int(args[2]))
+                    panel = product_position_panel(shop, layout(shop), cid, item)
+                elif action == "productexact":
+                    _set_step(shop, uid, "productexact", folder=cid, item=item, revision=d["revision"])
+                    panel = _prompt(f"Send a position from 1 to {len(d['lists'][cid])}.", "productpos", key, token(item))
+                elif action == "productremove":
+                    move_products(shop, cid, [item], remove=True, expected_revision=int(args[2]))
+                    panel = products_panel(shop, layout(shop), cid, 0)
+            else:
+                raise DraftError("This action is no longer available.")
+    except (DraftError, IndexError, KeyError, ValueError) as exc:
+        panel = (f"❌ {escape(str(exc) if isinstance(exc, DraftError) else 'Invalid or expired action.')}\n\nOpen Folder Management to continue.",
+                 markup([[button("⬅ Folder Management", "home")]]))
+    await _show(query, panel, fallback)
+
+
+async def handle_input(shop, update, context, *, sticker=False):
+    user = getattr(update, "effective_user", None)
+    uid = getattr(user, "id", None)
+    state = shop.user_state.get(uid, {})
+    step = str(state.get("step", ""))
+    if not step.startswith("folderdraft_") or not _authorized(shop, update):
+        return False
+    action = step[len("folderdraft_"):]
+    if action == "home":
+        return False
+    message = getattr(update, "effective_message", None) or getattr(update, "message", None)
+    if message is None:
+        return False
+    text = str(getattr(message, "text", "") or "").strip()
+    if not sticker and text in NAV_LABELS:
+        _set_step(shop, uid)
+        _temp(shop, uid).pop("folder_selection", None)
+        return False
+    if sticker and action not in {"newicon", "icon"}:
+        return False
+    try:
+        d = layout(shop)
+        cid = state.get("folder")
+        if state.get("revision") is not None and state["revision"] != d["revision"]:
+            raise DraftError("The draft has changed. Cancel and open this action again.")
+        if action == "name":
+            name = _validate_name(d, text)
+            _set_step(shop, uid, "newicon", name=name, revision=d["revision"])
+            panel = _prompt(f"😀 <b>{escape(name)}</b>\n\nSend one normal or Telegram custom emoji.")
+        elif action in {"newicon", "icon"}:
+            icon, custom, error = shop._extract_supported_icon_from_message(message)
+            if error:
+                await _reply(update, (error, _prompt("", "manage", token(cid))[1] if cid else _prompt("")[1]))
+                return True
+            if action == "newicon":
+                cid = create_folder(shop, state["name"], icon, custom)
+            else:
+                edit_folder(shop, cid, icon=icon, icon_custom_emoji_id=custom)
+            _set_step(shop, uid)
+            txt, kb = manage_panel(shop, layout(shop), cid)
+            panel = ("✅ Folder saved in draft.\n\n" + txt, kb)
+        elif action == "rename":
+            edit_folder(shop, cid, name=text)
+            _set_step(shop, uid)
+            panel = manage_panel(shop, layout(shop), cid)
+        elif action in {"folderexact", "productexact"}:
+            try:
+                position = int(text)
+            except ValueError:
+                raise DraftError("Send a positive whole number.")
+            if action == "folderexact":
+                move_folder(shop, cid, position)
+                panel = folder_position_panel(shop, layout(shop), cid)
+            else:
+                move_product(shop, cid, state["item"], position)
+                panel = product_position_panel(shop, layout(shop), cid, state["item"])
+            _set_step(shop, uid)
+        elif action == "search":
+            session = _session(shop, uid, d, state["nonce"])
+            session.update(query=text[:120], page=0)
+            _set_step(shop, uid)
+            panel = selection_panel(shop, d, session)
+        else:
+            return False
+    except (DraftError, KeyError) as exc:
+        panel = (f"❌ {escape(str(exc) if isinstance(exc, DraftError) else 'Action expired.')}", 
+                 markup([[button("⬅ Cancel", "manage", token(cid))]] if cid and cid in d["folders"] else [[button("⬅ Cancel", "home")]]))
+    await _reply(update, panel)
+    return True

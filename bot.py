@@ -3,6 +3,7 @@ import customer_admin
 import order_support
 import referral_program
 import giveaway
+import folder_management
 import sys
 import asyncio
 import hashlib
@@ -605,6 +606,8 @@ pending_crypto_deposits = {}
 pending_crypto_orders = {}
 used_txids = set()
 admin_temp = {}
+# Isolated layout draft: no product records, inventory, or financial state.
+folder_design_draft = {}
 next_product_number = len(PRODUCTS) + 1
 
 global_order_id = 1
@@ -670,6 +673,7 @@ def build_state_snapshot():
         category_order_snapshot = list(category_order)
         shop_order_snapshot = list(shop_order)
         api_product_mappings_snapshot = _json_safe(api_product_mappings)
+        folder_design_draft_snapshot = _json_safe(folder_design_draft)
 
     state = {
         "user_wallet": user_wallet,
@@ -687,6 +691,7 @@ def build_state_snapshot():
         "category_order": category_order_snapshot,
         "shop_order": shop_order_snapshot,
         "api_product_mappings": api_product_mappings_snapshot,
+        "folder_design_draft": folder_design_draft_snapshot,
         "seller_api_clients": {
             str(client_id): {
                 "name": str(client.get("name") or client_id),
@@ -743,6 +748,8 @@ def apply_loaded_state(data: dict):
     global CRYPTOMUS_PAYMENTS, CRYPTOMUS_PROCESSED
 
     data = _restore_datetime(data or {})
+    folder_design_draft.clear()
+    folder_design_draft.update(folder_management.restore(data.get("folder_design_draft")))
     referral_records.clear()
     referral_records.update(data.get("referral_records") or {})
     referral_sync_needed.set()
@@ -9559,6 +9566,7 @@ def bulk_pricing_clear_confirm_keyboard() -> InlineKeyboardMarkup:
 
 def admin_categories_keyboard() -> InlineKeyboardMarkup:
     return styled_admin_keyboard([
+        [InlineKeyboardButton("🗂 Folder Management (Draft)", callback_data="fd:home")],
         [InlineKeyboardButton("➕ Add Category", callback_data="category_add")],
         [InlineKeyboardButton("📋 View Categories", callback_data="category_view")],
         [InlineKeyboardButton("✏️ Rename Category", callback_data="category_rename_menu")],
@@ -11506,7 +11514,7 @@ def render_admin_categories_list() -> str:
             f"{index}. {category_icon_html(category)} "
             f"<b>{escape_html(category.get('name', category_id))}</b>{default_text}\n"
             f"   ID: <code>{escape_html(category_id)}</code> | "
-            f"Products: {len(get_category_product_ids(category_id))}"
+            f"Products: {len(configured_product_order_items(category_id))}"
         )
     return "\n".join(lines)
 
@@ -18320,6 +18328,8 @@ async def handle_dashboard_emoji_message(update: Update, user_id: int) -> bool:
 # TEXT HANDLER
 # =========================
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await folder_management.handle_input(sys.modules[__name__], update, context):
+        return
     if await giveaway.admin_input(sys.modules[__name__], update, context):
         return
     user_id = update.effective_user.id
@@ -19959,6 +19969,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
     data = query.data
+    if isinstance(data, str) and data.startswith(folder_management.PREFIX):
+        await folder_management.callback(sys.modules[__name__], update, context)
+        return
     if isinstance(data, str) and data.startswith(giveaway.ADMIN_PREFIX):
         await giveaway.admin_callback(sys.modules[__name__], update, context, data[len(giveaway.ADMIN_PREFIX):])
         return
@@ -21621,7 +21634,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if category_id == DEFAULT_CATEGORY_ID or category_id not in CATEGORIES:
             await send_inline_from_callback(query, "❌ <b>The default category cannot be deleted.</b>", admin_categories_keyboard())
             return
-        product_count = len(get_category_product_ids(category_id))
+        product_count = len(configured_product_order_items(category_id))
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ Confirm Delete", callback_data=f"category_confirm_delete_{category_id}")],
             [InlineKeyboardButton("❌ Cancel", callback_data="category_back")],
@@ -21641,17 +21654,24 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if category_id == DEFAULT_CATEGORY_ID or category_id not in CATEGORIES:
             await send_inline_from_callback(query, "❌ <b>The default category cannot be deleted.</b>", admin_categories_keyboard())
             return
+        # Move both local and mapped API products when deleting a legacy category.
+        # This keeps their existing identity and placement in the root catalog.
         moved_count = 0
-        for product in PRODUCTS.values():
-            if product.get("category_id") == category_id:
-                product["category_id"] = DEFAULT_CATEGORY_ID
-                moved_count += 1
-        CATEGORIES.pop(category_id, None)
-        if category_id in category_order:
-            category_order.remove(category_id)
-        category_item = f"category:{category_id}"
-        if category_item in shop_order:
-            shop_order.remove(category_item)
+        with shop_order_lock:
+            for product in PRODUCTS.values():
+                if product.get("category_id") == category_id:
+                    product["category_id"] = DEFAULT_CATEGORY_ID
+                    moved_count += 1
+            for _, mapping in saved_api_shop_mappings():
+                if mapping.get("category_id") == category_id:
+                    mapping["category_id"] = DEFAULT_CATEGORY_ID
+                    moved_count += 1
+            CATEGORIES.pop(category_id, None)
+            if category_id in category_order:
+                category_order.remove(category_id)
+            category_item = f"category:{category_id}"
+            if category_item in shop_order:
+                shop_order.remove(category_item)
         reset_admin_temp(user_id)
         user_state[user_id] = {"step": "admin_categories"}
         await send_inline_from_callback(
@@ -24108,6 +24128,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # CATEGORY ICON STICKER HANDLER
 # =========================
 async def handle_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await folder_management.handle_input(sys.modules[__name__], update, context, sticker=True):
+        return True
     user_id = update.effective_user.id
     ensure_user(user_id, update.effective_user)
     if user_mode.get(user_id) != "admin":
@@ -24290,7 +24312,9 @@ async def handle_callback_persistent(update: Update, context: ContextTypes.DEFAU
             ))
             or callback_data in {"noop", "back_shop_cards", "user_dashboard_shop"}
         )
-        if not pure_store_navigation or not user_was_known:
+        if callback_data.startswith(folder_management.PREFIX):
+            pass  # Folder draft mutations save synchronously; navigation does not write.
+        elif not pure_store_navigation or not user_was_known:
             save_bot_state()
 
 
