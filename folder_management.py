@@ -22,6 +22,8 @@ SCHEMA = 1
 PAGE_SIZE = 10
 PREVIEW_SIZE = 24
 PACKAGE_SIZE = 15
+BUTTON_SIZES = {"auto": "Auto", "small": "Small", "medium": "Medium", "full": "Full Width"}
+BUTTON_COLUMNS = {"auto": 3, "small": 3, "medium": 2, "full": 1}
 NAV_LABELS = {
     "📦 Products", "📥 Stock", "🗂 Categories", "🎟 Promo Admin", "📦 Orders Admin",
     "💳 Deposits Admin", "👤 Users Admin", "💰 User Balance", "🔔 Notify Requests",
@@ -124,6 +126,9 @@ def restore(value):
         custom = str(info.get("icon_custom_emoji_id") or "")
         if custom and custom.isdigit():
             folder["icon_custom_emoji_id"] = custom
+        size = info.get("button_size")
+        if isinstance(size, str) and size in BUTTON_SIZES and size != "auto":
+            folder["button_size"] = size
         folders[cid] = folder
     order = []
     for cid in value.get("folder_order", []) if isinstance(value.get("folder_order"), list) else []:
@@ -415,6 +420,61 @@ def apply_folder_emoji(shop, cid, expected_revision, expected_release):
             raise DraftError("Could not save the live emoji. Previous emoji restored; please retry.") from exc
 
 
+def _button_size(folder):
+    size = folder.get("button_size", "auto")
+    return size if isinstance(size, str) and size in BUTTON_SIZES else "auto"
+
+
+def _set_button_size(folder, size):
+    if size == "auto":
+        folder.pop("button_size", None)
+    else:
+        folder["button_size"] = size
+
+
+def set_folder_button_size(shop, cid, size, expected_revision, expected_release):
+    """Save only one folder's size, in both draft and existing live snapshot."""
+    if size not in BUTTON_SIZES:
+        raise DraftError("Invalid button size.")
+    with shop.topup_credit_lock, shop.shop_order_lock:
+        d = layout(shop)
+        published = restore_published(shop.folder_design_live)
+        release_token = token(published["release_id"]) if published else "-"
+        if (cid not in d["folders"] or d["revision"] != expected_revision
+                or release_token != expected_release):
+            raise DraftError("The draft or live design changed. Open Button Size again.")
+        live_folder = published["layout"]["folders"].get(cid) if published else None
+        live = live_folder is not None
+        if _button_size(d["folders"][cid]) == size and (not live or _button_size(live_folder) == size):
+            return live
+        old_draft = copy.deepcopy(shop.folder_design_draft)
+        old_live = copy.deepcopy(shop.folder_design_live)
+        # Preserve all raw saved assignments and metadata; only fall back to the
+        # reconciled draft when there is no saved draft or this is a new legacy folder.
+        raw = restore(old_draft)
+        new_draft = copy.deepcopy(old_draft if raw and cid in raw["folders"] else d)
+        _set_button_size(new_draft["folders"][cid], size)
+        new_draft["revision"] = d["revision"] + 1
+        new_live = copy.deepcopy(old_live)
+        if live:
+            _set_button_size(new_live["layout"]["folders"][cid], size)
+            new_live["release_id"] = secrets.token_hex(12)
+        shop.folder_design_draft.clear()
+        shop.folder_design_draft.update(new_draft)
+        if live:
+            shop.folder_design_live.clear()
+            shop.folder_design_live.update(new_live)
+        try:
+            shop.save_bot_state_strict()
+        except Exception as exc:
+            shop.folder_design_draft.clear()
+            shop.folder_design_draft.update(old_draft)
+            shop.folder_design_live.clear()
+            shop.folder_design_live.update(old_live)
+            raise DraftError("Could not save button size. Previous size restored; please retry.") from exc
+        return live
+
+
 def move_products(shop, cid, selected, *, remove=False, expected_revision=None):
     selected = set(selected)
     root = shop.DEFAULT_CATEGORY_ID
@@ -629,12 +689,14 @@ def manage_panel(shop, d, cid):
             f"Products: {len(items)} ({local} local, {len(items)-local} API)\n"
             f"Visibility: {'Visible' if f['visible'] else 'Hidden'}\n"
             f"Emoji: {'Custom / animated' if custom else 'Normal'}\n"
-            f"Emoji status: {status}\n\nOther folder changes remain draft only.")
+            f"Emoji status: {status}\n"
+            f"Button size: {BUTTON_SIZES[_button_size(f)]}\n\nOther folder changes remain draft only.")
     key = token(cid)
     rows = [[button("✏ Rename", "rename", key), button("😀 Edit Emoji", "icon", key)]]
     if pending:
         rows.append([button("✅ Apply Emoji to Live", "emojipreview", key, d["revision"], token(release["release_id"]))])
     return text, markup(rows + [
+        [button("📐 Button Size", "size", key)],
         [button("➕ Add Products", "add", key)],
         [button("📋 View Products", "products", key, 0), button("➖ Remove Products", "remove", key)],
         [button("↕ Reorder Products", "products", key, 0)],
@@ -643,6 +705,28 @@ def manage_panel(shop, d, cid):
         [button("🗑 Delete Folder", "delete", key)],
         [button("⬅ Folders", "folders", 0)],
     ])
+
+
+def button_size_panel(shop, d, cid):
+    f = d["folders"][cid]
+    published = restore_published(shop.folder_design_live)
+    release_token = token(published["release_id"]) if published else "-"
+    existing = published and cid in published["layout"]["folders"]
+    current = _button_size(f)
+    descriptions = {
+        "auto": "Automatic fit", "small": "Up to 3 per row",
+        "medium": "Up to 2 per row", "full": "1 per row",
+    }
+    rows = [[button(f"{'✅ ' if size == current else ''}{label} — {descriptions[size]}",
+                    "sizeyes", token(cid), size, d["revision"], release_token)]
+            for size, label in BUTTON_SIZES.items()]
+    rows.append([button("⬅ Cancel", "manage", token(cid))])
+    text = (f"📐 <b>BUTTON SIZE</b>\n\n{escape(f['name'])}\n"
+            f"Current: {BUTTON_SIZES[current]}\n\nChoose the maximum buttons per row. Long names still receive enough space. "
+            "Adjacent folders share a row when they fit; order stays unchanged.\n\n"
+            + ("Your selection applies only this folder's button size to the live shop and draft immediately."
+               if existing else "Your selection is saved in the draft. Publish this new folder to make it live."))
+    return text, markup(rows)
 
 
 def folder_position_panel(shop, d, cid):
@@ -779,10 +863,13 @@ def _folder_width(name):
                for ch in str(name))
 
 
-def _folder_rows(buttons, names):
-    """Choose up to 3 equal-width Telegram buttons per row without reordering."""
-    counts = [3 if _folder_width(name) <= 9 else
-              2 if _folder_width(name) <= 14 else 1 for name in names]
+def _folder_rows(buttons, folders):
+    """Choose equal-width Telegram rows without reordering or clipping names."""
+    counts = []
+    for folder in folders:
+        width = _folder_width(folder["name"])
+        safe = 3 if width <= 9 else 2 if width <= 14 else 1
+        counts.append(min(safe, BUTTON_COLUMNS[_button_size(folder)]))
     rows = []
     index = 0
     while index < len(buttons):
@@ -870,7 +957,7 @@ def design_panel(shop, d, user_id, category_id=None, page=0, *, preview=False, s
             prefix = "" if custom else shop._category_normal_icon_text(f) + " "
             label = prefix + f["name"]
             buttons.append(_design_button(shop, label, _route(preview, "folder", token(cid), 0), styled, style, custom))
-        rows = _folder_rows(buttons, [d["folders"][cid]["name"] for cid in batch])
+        rows = _folder_rows(buttons, [d["folders"][cid] for cid in batch])
         rows += _design_nav(shop, user_id, preview, "root", page, pages)
         end_data = _route(True, "home") if preview else "user_back_to_dashboard"
         end_label = "⬅ Folder Management" if preview else f"🏠 {shop.t(user_id, 'back_to_menu')}"
@@ -1092,6 +1179,14 @@ async def callback(shop, update, context):
             key = token(cid)
             if action == "manage":
                 panel = manage_panel(shop, d, cid)
+            elif action == "size":
+                panel = button_size_panel(shop, d, cid)
+            elif action == "sizeyes":
+                is_live = set_folder_button_size(shop, cid, args[1], int(args[2]), args[3])
+                txt, kb = manage_panel(shop, layout(shop), cid)
+                panel = (f"✅ Button size saved: {BUTTON_SIZES[args[1]]}. "
+                         + ("Live shop updated." if is_live else "Draft updated; publish the new folder to make it live.")
+                         + "\n\n" + txt, kb)
             elif action == "emojipreview":
                 panel = emoji_preview_panel(shop, d, cid, int(args[1]), args[2])
                 fallback = emoji_preview_panel(shop, d, cid, int(args[1]), args[2], styled=False)

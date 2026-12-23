@@ -529,3 +529,115 @@ def test_custom_message_entity_edit_then_scoped_live_confirmation(catalog):
     assert confirm.text == "ChatGPT Codex Token"
     click(f, confirm.callback_data)
     assert fd.active_layout(bot)["folders"]["codex"]["icon_custom_emoji_id"] == "987654321"
+
+
+def change_size(f, cid, label):
+    q = click(f, f"fd:manage:{fd.token(cid)}")
+    q = click(f, key(current_keyboard(q), "Button Size"))
+    assert "BUTTON SIZE" in q.edit_message_text.await_args.kwargs["text"]
+    data = key(current_keyboard(q), label)
+    assert len(data.encode()) <= 64
+    return click(f, data), data
+
+
+def test_button_size_default_and_manual_layout_preserve_full_names_and_order(catalog):
+    f, _ = catalog
+    gem = assign_root()
+    fd.move_folder(bot, gem, 1)
+    for index, name in enumerate(("Grok", "ChatGPT", "Canva"), 2):
+        cid = fd.create_folder(bot, name, "✨")
+        f.add_local(cid, name, 1)
+        fd.move_products(bot, cid, ["product:" + cid])
+        fd.move_folder(bot, cid, index)
+    publish()
+    orig = open_shop(f)["reply_markup"]
+    def folders(kb):
+        return [b.callback_data for b in keyboard_buttons(kb) if b.callback_data.startswith("fl:folder:")]
+    def row_of(kb, cid):
+        return next(row for row in kb.inline_keyboard if any(b.callback_data == f"fl:folder:{fd.token(cid)}:0" for b in row))
+    assert len(row_of(orig, gem)) == 3
+    assert "button_size" not in fd.active_layout(bot)["folders"][gem]
+    for label, mode, cols in [("Full Width", "full", 1), ("Medium", "medium", 2), ("Small", "small", 3), ("Auto", "auto", 3)]:
+        q, _ = change_size(f, gem, label)
+        assert "Live shop updated" in q.edit_message_text.await_args.kwargs["text"]
+        assert fd._button_size(fd.active_layout(bot)["folders"][gem]) == mode
+        kb = open_shop(f)["reply_markup"]
+        assert folders(kb) == folders(orig)
+        assert len(row_of(kb, gem)) == cols
+        assert len(row_of(kb, "codex")) == 1
+        preview = fd.preview_root(bot, fd.layout(bot), f.user_id, 0)[1]
+        plain = fd.design_panel(bot, fd.active_layout(bot), f.user_id, styled=False)[1]
+        assert [len(row) for row in preview.inline_keyboard] == [len(row) for row in kb.inline_keyboard]
+        assert [len(row) for row in plain.inline_keyboard] == [len(row) for row in kb.inline_keyboard]
+    assert open_shop(f)["reply_markup"].to_dict() == orig.to_dict()
+    change_size(f, "codex", "Small")
+    assert len(row_of(open_shop(f)["reply_markup"], "codex")) == 1
+
+
+def test_change_button_size_only_updates_target_metadata_and_rejects_stale_click(catalog):
+    f, save = catalog
+    gem = assign_root()
+    publish()
+    fd.edit_folder(bot, gem, name="Pending name", icon="✨", icon_custom_emoji_id="987654321")
+    fd.edit_folder(bot, "claude", visible=False)
+    fd.move_folder(bot, gem, 1)
+    old_catalog = snapshot_live()
+    old_live = copy.deepcopy(bot.folder_design_live)
+    old_draft = copy.deepcopy(bot.folder_design_draft)
+    q, stale = change_size(f, gem, "Full Width")
+    assert "Live shop updated" in q.edit_message_text.await_args.kwargs["text"]
+    actual = copy.deepcopy(bot.folder_design_live)
+    assert actual.pop("release_id") != old_live.pop("release_id")
+    old_live["layout"]["folders"][gem]["button_size"] = "full"
+    assert actual == old_live
+    old_draft["folders"][gem]["button_size"] = "full"
+    old_draft["revision"] += 1
+    assert bot.folder_design_draft == old_draft
+    assert snapshot_live() == old_catalog
+    count = save.call_count
+    q = click(f, stale)
+    assert "changed" in q.edit_message_text.await_args.kwargs["text"]
+    assert save.call_count == count
+    assert fd.restore(bot.folder_design_draft)["folders"][gem]["button_size"] == "full"
+    assert fd.restore_published(bot.folder_design_live)["layout"]["folders"][gem]["button_size"] == "full"
+
+
+def test_size_for_new_folder_remains_draft_only_and_invalid_size_fails(catalog):
+    f, _ = catalog
+    assign_root()
+    publish()
+    original = copy.deepcopy(bot.folder_design_live)
+    new = fd.create_folder(bot, "Unpublished brand", "✨")
+    q, _ = change_size(f, new, "Full Width")
+    assert "Draft updated" in q.edit_message_text.await_args.kwargs["text"]
+    assert bot.folder_design_live == original
+    assert fd.layout(bot)["folders"][new]["button_size"] == "full"
+    with pytest.raises(fd.DraftError, match="Invalid"):
+        fd.set_folder_button_size(bot, new, "invalid", fd.layout(bot)["revision"], fd.token(original["release_id"]))
+
+
+def test_button_size_save_failure_rolls_back_draft_and_live(catalog):
+    _, save = catalog
+    cid = assign_root()
+    publish()
+    draft = copy.deepcopy(bot.folder_design_draft)
+    published = copy.deepcopy(bot.folder_design_live)
+    save.side_effect = OSError("fake outage")
+    with pytest.raises(fd.DraftError, match="Previous size restored"):
+        fd.set_folder_button_size(bot, cid, "full", fd.layout(bot)["revision"], fd.token(published["release_id"]))
+    assert bot.folder_design_live == published and bot.folder_design_draft == draft
+
+
+def test_button_size_survives_state_restart(catalog, monkeypatch, tmp_path):
+    f, _ = catalog
+    monkeypatch.setattr(bot, "save_bot_state_strict", REAL_STRICT_SAVE)
+    monkeypatch.setattr(bot, "USE_DATABASE", False)
+    monkeypatch.setattr(bot, "BOT_STATE_FILE", str(tmp_path / "bot_state.json"))
+    cid = assign_root()
+    publish()
+    change_size(f, cid, "Full Width")
+    bot.folder_design_live.clear()
+    bot.folder_design_draft.clear()
+    bot.load_bot_state()
+    assert fd.active_layout(bot)["folders"][cid]["button_size"] == "full"
+    assert fd.layout(bot)["folders"][cid]["button_size"] == "full"

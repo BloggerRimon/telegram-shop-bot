@@ -7,6 +7,7 @@ controls remain available and continue to edit the original catalog.
 
 - Create a folder with a name and normal emoji or Telegram custom emoji.
 - An existing live folder’s saved normal or custom/animated emoji can be applied separately via **Apply Emoji to Live**, then tap the preview button. The actual Telegram custom icon is previewed before confirmation; if rejected, no live change is made. Other draft edits remain unpublished. A new folder still requires Publish New Design.
+- **Button Size** in Manage Folder lets the admin choose Auto, Small (up to three buttons per row), Medium (up to two), or Full Width (one). Long names are protected by the automatic fit limit. For existing published folders, selecting a size updates only that folder’s size in the live snapshot and draft immediately. New folders remain draft-only until publication. Existing folders default to Auto, retaining the previous row layout.
 - Rename folders, edit the emoji, show/hide, delete, reorder, and bulk add or
   remove existing local and API products using search and multiple pages.
 - Set a folder or package to an exact position or move it up/down. The grid
