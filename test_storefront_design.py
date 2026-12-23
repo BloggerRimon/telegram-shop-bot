@@ -19,6 +19,12 @@ def isolate_release(monkeypatch):
     monkeypatch.setattr(bot, "folder_design_live", {})
 
 
+def assign_root():
+    cid = fd.create_folder(bot, "Gemini", "✨")
+    fd.move_products(bot, cid, list(fd.layout(bot)["lists"][bot.DEFAULT_CATEGORY_ID]))
+    return cid
+
+
 def publish():
     fd.publish(bot, fd.release_fingerprint(bot))
 
@@ -53,15 +59,14 @@ def test_deploy_default_keeps_original_customer_menu_and_draft(catalog):
 def test_publish_two_step_preserves_all_original_records(catalog):
     f, save = catalog
     before = snapshot_live()
-    cid = fd.create_folder(bot, "Gemini", "✨")
-    fd.move_products(bot, cid, ["product:first"])
+    cid = assign_root()
     q = click(f, "fd:publish")
     assert not bot.folder_design_live
     confirmation = key(current_keyboard(q), "Confirm Publish")
     assert "Total configured products: 4" in q.edit_message_text.await_args.kwargs["text"]
     q = click(f, confirmation)
     assert "New customer design published" in q.edit_message_text.await_args.kwargs["text"]
-    assert fd.active_layout(bot)["lists"][cid] == ["product:first"]
+    assert fd.active_layout(bot)["lists"][cid] == ["product:first", bot.api_product_shop_order_item("gemini-api", "seller_2")]
     assert snapshot_live() == before
     assert save.call_count == 3
     # A pressed confirmation is single-use.
@@ -72,6 +77,7 @@ def test_publish_two_step_preserves_all_original_records(catalog):
 
 def test_unconfirmed_wrong_user_group_stale_and_cancelled_publish(catalog):
     f, save = catalog
+    assign_root()
     q = click(f, "fd:publish")
     confirm = key(current_keyboard(q), "Confirm Publish")
     for kwargs in ({"uid": 999}, {"chat_type": "group"}, {"chat_id": 999}):
@@ -86,20 +92,22 @@ def test_unconfirmed_wrong_user_group_stale_and_cancelled_publish(catalog):
     click(f, "fd:home")
     q = click(f, confirm)
     assert "expired" in q.edit_message_text.await_args.kwargs["text"]
-    assert save.call_count == 1
+    assert save.call_count == 3
 
 
 def test_catalog_change_requires_new_confirmation_but_stock_price_dont(catalog):
     f, _ = catalog
+    cid = assign_root()
     fingerprint = fd.release_fingerprint(bot)
     f.add_local("new", "New product", 8)
     with pytest.raises(fd.DraftError, match="changed"):
         fd.publish(bot, fingerprint)
+    fd.move_products(bot, cid, ["product:new"])
     fingerprint = fd.release_fingerprint(bot)
     bot.PRODUCTS["first"]["price"] = 9
     bot.PRODUCTS["first"]["display_stock"] = 3
     fd.publish(bot, fingerprint)
-    assert "product:new" in fd.active_layout(bot)["lists"][bot.DEFAULT_CATEGORY_ID]
+    assert "product:new" in fd.active_layout(bot)["lists"][cid]
 
 
 def test_root_grid_and_folder_package_callbacks_match_original(catalog):
@@ -128,13 +136,13 @@ def test_root_grid_and_folder_package_callbacks_match_original(catalog):
 
 def test_current_price_stock_notify_and_no_disabled_listing(catalog):
     f, _ = catalog
+    cid = assign_root()
     publish()
-    root = bot.DEFAULT_CATEGORY_ID
     bot.PRODUCTS["first"]["price"] = 4.5
     bot.PRODUCTS["first"]["display_stock"] = 0
     mapping = bot.api_product_mappings[bot.seller_api_mapping_key("gemini-api", "seller_2")]
     mapping["enabled"] = False
-    kb = open_shop(f, root)["reply_markup"]
+    kb = open_shop(f, cid)["reply_markup"]
     b = kb.inline_keyboard[0][0]
     assert b.callback_data == "shop_notify_first"
     assert "4.50" in b.text and "Notify" in b.text
@@ -144,6 +152,7 @@ def test_current_price_stock_notify_and_no_disabled_listing(catalog):
 
 def test_draft_edits_after_publish_do_not_leak_until_republished(catalog):
     f, _ = catalog
+    assign_root()
     publish()
     baseline = open_shop(f)["reply_markup"].to_dict()
     fd.edit_folder(bot, "codex", name="Renamed", visible=False)
@@ -159,6 +168,7 @@ def test_draft_edits_after_publish_do_not_leak_until_republished(catalog):
 
 def test_new_product_reconciles_and_deleted_product_disappears(catalog):
     f, _ = catalog
+    assign_root()
     publish()
     f.add_local("new", "Added later", 4, category_id="codex")
     del bot.PRODUCTS["second"]
@@ -171,15 +181,14 @@ def test_new_product_reconciles_and_deleted_product_disappears(catalog):
 def test_revert_restores_legacy_and_keeps_draft(catalog):
     f, _ = catalog
     before = open_shop(f)["reply_markup"].to_dict()
-    cid = fd.create_folder(bot, "Gemini", "✨")
-    fd.move_products(bot, cid, ["product:first"])
+    cid = assign_root()
     publish()
     q = click(f, "fd:revert")
     assert fd.active_layout(bot)
     q = click(f, key(current_keyboard(q), "Confirm Restore"))
     assert "Original design restored" in q.edit_message_text.await_args.kwargs["text"]
     assert fd.active_layout(bot) is None
-    assert fd.layout(bot)["lists"][cid] == ["product:first"]
+    assert fd.layout(bot)["lists"][cid] == ["product:first", bot.api_product_shop_order_item("gemini-api", "seller_2")]
     assert open_shop(f)["reply_markup"].to_dict() == before
     q = click_live(f, "fl:folder:" + fd.token(cid) + ":0")
     assert current_keyboard(q).to_dict() == before
@@ -187,6 +196,7 @@ def test_revert_restores_legacy_and_keeps_draft(catalog):
 
 def test_release_failure_restores_draft_and_active_state(catalog):
     _, save = catalog
+    assign_root()
     publish()
     fd.edit_folder(bot, "codex", name="Draft only")
     old = copy.deepcopy((bot.folder_design_draft, bot.folder_design_live))
@@ -204,8 +214,7 @@ def test_publication_persists_through_restart(catalog, monkeypatch, tmp_path):
     monkeypatch.setattr(bot, "save_bot_state_strict", REAL_STRICT_SAVE)
     monkeypatch.setattr(bot, "USE_DATABASE", False)
     monkeypatch.setattr(bot, "BOT_STATE_FILE", str(tmp_path / "bot_state.json"))
-    cid = fd.create_folder(bot, "Gemini", "✨")
-    fd.move_products(bot, cid, ["product:first"])
+    cid = assign_root()
     publish()
     expected = copy.deepcopy(bot.folder_design_live)
     assert json.loads((tmp_path / "bot_state.json").read_text())["folder_design_live"] == expected
@@ -213,7 +222,7 @@ def test_publication_persists_through_restart(catalog, monkeypatch, tmp_path):
     bot.folder_design_draft.clear()
     bot.load_bot_state()
     assert bot.folder_design_live == expected
-    assert fd.active_layout(bot)["lists"][cid] == ["product:first"]
+    assert fd.active_layout(bot)["lists"][cid] == ["product:first", bot.api_product_shop_order_item("gemini-api", "seller_2")]
     assert bot.PRODUCTS["first"]["category_id"] == bot.DEFAULT_CATEGORY_ID
     fd.revert_to_legacy(bot, fd.release_fingerprint(bot))
     bot.load_bot_state()
@@ -222,6 +231,7 @@ def test_publication_persists_through_restart(catalog, monkeypatch, tmp_path):
 
 def test_pagination_and_back_to_source_folder(catalog):
     f, _ = catalog
+    assign_root()
     for i in range(25):
         fd.create_folder(bot, f"Brand {i}", "📁")
     for i in range(20):
@@ -240,10 +250,11 @@ def test_pagination_and_back_to_source_folder(catalog):
 def test_plain_fallback_strips_custom_icons_and_preserves_callback(catalog):
     f, _ = catalog
     bot.PRODUCTS["first"]["icon_custom_emoji_id"] = "1234567890"
+    cid = assign_root()
     publish()
     source = SimpleNamespace(from_user=SimpleNamespace(id=f.user_id), chat_id=f.user_id,
                              reply_text=AsyncMock(side_effect=[BadRequest("Invalid icon"), None]))
-    asyncio.run(bot.send_shop_cards_message(source, category_id=bot.DEFAULT_CATEGORY_ID))
+    asyncio.run(bot.send_shop_cards_message(source, category_id=cid))
     first, second = source.reply_text.await_args_list
     a, b = first.kwargs["reply_markup"], second.kwargs["reply_markup"]
     assert any(x.to_dict().get("icon_custom_emoji_id") for x in keyboard_buttons(a))
@@ -253,19 +264,19 @@ def test_plain_fallback_strips_custom_icons_and_preserves_callback(catalog):
 
 def test_reset_draft_uses_published_layout_not_legacy(catalog):
     _, _ = catalog
-    cid = fd.create_folder(bot, "Gemini", "✨")
-    fd.move_products(bot, cid, ["product:first"])
+    cid = assign_root()
     publish()
     fd.delete_folder(bot, cid)
     fd.reset_draft(bot, fd.layout(bot)["revision"])
-    assert fd.layout(bot)["lists"][cid] == ["product:first"]
+    assert fd.layout(bot)["lists"][cid] == ["product:first", bot.api_product_shop_order_item("gemini-api", "seller_2")]
 
 
 def test_long_product_label_keeps_price_and_stock(catalog):
     f, _ = catalog
     bot.PRODUCTS["first"]["name"] = "Long Product Name " * 12
+    cid = assign_root()
     publish()
-    button = open_shop(f, bot.DEFAULT_CATEGORY_ID)["reply_markup"].inline_keyboard[0][0]
+    button = open_shop(f, cid)["reply_markup"].inline_keyboard[0][0]
     assert "$2.20" in button.text and "1 Pcs" in button.text
     assert len(button.text) <= 60
 
@@ -283,6 +294,7 @@ def test_publish_rejects_hiding_all_available_products_even_with_empty_folder(ca
 
 def test_customer_navigation_channel_check_and_plain_stale_callbacks(catalog):
     f, _ = catalog
+    assign_root()
     publish()
     u = callback_update(f, "fl:folder:" + fd.token("codex") + ":0")
     with patch.object(bot, "ensure_channel_access", new_callable=AsyncMock, return_value=False) as gate:
@@ -293,3 +305,59 @@ def test_customer_navigation_channel_check_and_plain_stale_callbacks(catalog):
     for invalid in ["fl:folder:nonexistent:0", "fl:root:bad", "fl:folder", "fl:other"]:
         q = click_live(f, invalid)
         assert "Choose a product folder" in q.edit_message_text.await_args.kwargs["text"]
+
+
+def test_uncategorized_is_admin_only_and_blocks_publication(catalog):
+    f, save = catalog
+    assert "Unassigned: <b>2</b>" in fd.home(bot)[0]
+    preview_text, preview_buttons = fd.preview_root(bot, fd.layout(bot), f.user_id, 0)
+    assert "2 unassigned product(s)" in preview_text
+    assert not any('Uncategorized' in b.text or 'Unassigned' in b.text for b in keyboard_buttons(preview_buttons))
+    q = click(f, "fd:publish")
+    assert "still need a folder" in q.edit_message_text.await_args.kwargs["text"]
+    assert not bot.folder_design_live
+    direct_preview = fd.preview_folder(bot, fd.layout(bot), f.user_id, bot.DEFAULT_CATEGORY_ID, 0)
+    assert direct_preview[1].to_dict() == preview_buttons.to_dict()
+    save.assert_not_called()
+
+
+def test_new_local_and_api_product_unassigned_until_folder_published(catalog):
+    f, _ = catalog
+    cid = assign_root()
+    publish()
+    f.add_local("later", "New local", 4)
+    f.add_api("later-api", "seller_2")
+    root = bot.DEFAULT_CATEGORY_ID
+    assert len(fd.active_layout(bot)["lists"][root]) == 2
+    assert "2 product(s) are not yet listed" in fd.home(bot)[0]
+    grid = open_shop(f)["reply_markup"].to_dict()
+    assert open_shop(f, root)["reply_markup"].to_dict() == grid
+    assert current_keyboard(click_live(f, f"fl:folder:{fd.token(root)}:0")).to_dict() == grid
+    assert "New local" not in str(grid)
+    fd.move_products(bot, cid, list(fd.layout(bot)["lists"][root]))
+    with pytest.raises(fd.DraftError, match="still need a folder"):
+        # The active snapshot still has pending records; the newly assigned draft is valid.
+        fd._validate_release(bot, fd.active_layout(bot))
+    assert "New local" not in str(open_shop(f, cid)["reply_markup"].to_dict())
+    publish()
+    assert "New local" in str(open_shop(f, cid)["reply_markup"].to_dict())
+    assert "later-api" in str(fd.active_layout(bot)["lists"][cid])
+
+
+def test_new_legacy_folder_requires_design_publish(catalog):
+    f, _ = catalog
+    assign_root()
+    publish()
+    f.add_category("brandnew", "New Brand")
+    f.add_local("brand-product", "New brand item", 10, category_id="brandnew")
+    assert "brandnew" not in fd.active_layout(bot)["folders"]
+    assert "brandnew" in fd.layout(bot)["folders"]
+    assert "New Brand" not in str(open_shop(f)["reply_markup"].to_dict())
+    publish()
+    assert "New Brand" in str(open_shop(f)["reply_markup"].to_dict())
+
+
+def test_admin_cannot_create_generic_unassigned_customer_folder(catalog):
+    for name in ["Uncategorized", "Unassigned", "Uncategorized Products", "Unassigned Products"]:
+        with pytest.raises(fd.DraftError, match="brand or service"):
+            fd.create_folder(bot, name, "📁")

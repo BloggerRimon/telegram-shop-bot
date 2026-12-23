@@ -13540,7 +13540,7 @@ async def send_shop_cards_message(
     published = folder_management.active_layout(sys.modules[__name__])
     if published is not None:
         # This read-only overlay never changes product IDs or purchase routes.
-        if category_id != DEFAULT_CATEGORY_ID and category_id not in folder_management._visible_folder_ids(published):
+        if category_id not in folder_management._visible_folder_ids(published):
             category_id = None
         chat_id = getattr(getattr(source, "message", source), "chat_id", None)
         navigation = _storefront_context(viewer_id, reset=reset, chat_id=chat_id)

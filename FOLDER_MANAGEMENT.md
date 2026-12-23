@@ -11,7 +11,7 @@ controls remain available and continue to edit the original catalog.
 - Set a folder or package to an exact position or move it up/down. The grid
   follows the configured order left to right, then top to bottom.
 - Removing products or deleting draft folders returns the item references to
-  Uncategorized. It never deletes actual products.
+  Unassigned, an admin-only list. It never deletes actual products.
 - Preview the 3-column folder grid and full-width package rows with current
   prices, stock and availability. Preview has no purchase or notify callbacks.
 - Reset Draft copies the currently published design, or the original layout
@@ -23,7 +23,7 @@ A deployment of this code does **not** activate the new customer design. Old
 state has no published layout, so the original customer menu stays active.
 Existing draft state is loaded unchanged and reconciled with current product
 identities. After reviewing the preview, choose **Publish New Design**, review
-folder and product counts, then **Confirm Publish**. The private admin-only,
+folder and product counts, then **Confirm Publish**. Every configured local and mapped API product must belong to a named service folder before publishing; the unassigned list is never visible to customers. The private admin-only,
 single-use confirmation is invalidated by a draft or catalog layout change.
 If the original catalog changed, the review explicitly warns that the draft
 layout takes precedence for existing assignments. A failed save restores the
@@ -37,8 +37,9 @@ with confirmation switches back to the legacy menu and preserves the draft.
 
 ## Customer browsing
 
-The root uses three folder buttons per row, up to 24 folders per page; remaining
-uncategorized products have a separate full-width entry when available. Packages
+The root uses three folder buttons per row, up to 24 folders per page. There is
+no Uncategorized or Unassigned customer folder, even if new products are added
+after publication. Packages
 use full-width rows, 15 per page, from the original local/API catalog. Existing
 product detail, notification, checkout and supplier callback identifiers are
 reused; prices, stock, promotions and VIP pricing are read dynamically. A return
@@ -52,8 +53,9 @@ current availability.
 Hidden folders are excluded from browsing; this is not a product disable or
 revocation of old purchase links. The original availability controls still
 apply to product callbacks. New catalog records are included using their
-legacy category if present in the design, otherwise Uncategorized; removed
-catalog records disappear. Existing published assignments are not overridden
+legacy category if already present in the published design. Records without a
+published folder remain admin-only until assigned and published. New legacy
+folders are not automatically published; removed catalog records disappear. Existing published assignments are not overridden
 by legacy category movement or renaming. Use Folder Management for design
 changes and publish again. The original layout remains available for rollback.
 

@@ -145,14 +145,14 @@ def restore(value):
             "base_signature": str(value.get("base_signature") or "")}
 
 
-def _reconcile(shop, draft, live):
+def _reconcile(shop, draft, live, *, import_new_folders=True):
     """Project current identities into the draft, preserving explicit changes."""
     root = shop.DEFAULT_CATEGORY_ID
     folders = draft["folders"]
     folders.pop(root, None)
     draft["folder_order"] = [cid for cid in draft["folder_order"] if cid in folders]
     for cid in live["folder_order"]:
-        if cid not in folders and cid not in draft["removed_folders"]:
+        if import_new_folders and cid not in folders and cid not in draft["removed_folders"]:
             folders[cid] = copy.deepcopy(live["folders"][cid])
             draft["folder_order"].append(cid)
     valid_lists = [root, *draft["folder_order"]]
@@ -192,7 +192,7 @@ def active_layout(shop):
         published = restore_published(shop.folder_design_live)
         if not published:
             return None
-        return _reconcile(shop, published["layout"], live_layout(shop))
+        return _reconcile(shop, published["layout"], live_layout(shop), import_new_folders=False)
 
 
 def layout(shop):
@@ -217,16 +217,20 @@ def _validate_release(shop, draft):
     order = draft["folder_order"]
     if len(order) != len(set(order)) or set(order) != set(draft["folders"]):
         raise DraftError("Folder order is invalid. Review the draft again.")
+    if any(f["name"].strip().casefold() in {"uncategorized", "uncategorized products", "unassigned", "unassigned products"} for f in draft["folders"].values()):
+        raise DraftError("Rename generic unassigned/uncategorized folders to their brand or service name before publishing.")
     if set(draft["lists"]) != {root, *order}:
         raise DraftError("Folder assignments are invalid. Review the draft again.")
     assigned = [i for items in draft["lists"].values() for i in items]
     expected = {i for items in live_layout(shop)["lists"].values() for i in items}
     if len(assigned) != len(set(assigned)) or set(assigned) != expected:
         raise DraftError("Product assignments changed. Review the draft again.")
+    if draft["lists"][root]:
+        raise DraftError(f"{len(draft['lists'][root])} product(s) still need a folder. Assign every local and API product before publishing.")
     enabled = {item for item in expected if (_item_info(shop, item) or {}).get("enabled")}
-    exposed = set(draft["lists"][root]) | {item for cid in order if draft["folders"][cid]["visible"] for item in draft["lists"][cid]}
+    exposed = {item for cid in order if draft["folders"][cid]["visible"] for item in draft["lists"][cid]}
     if enabled and not enabled.intersection(exposed):
-        raise DraftError("All available products would be hidden. Keep a populated folder visible or move products to Uncategorized.")
+        raise DraftError("All available products would be hidden. Keep a populated folder visible.")
 
 
 def _change_release(shop, fingerprint, *, revert=False):
@@ -303,6 +307,8 @@ def _validate_name(draft, name, skip=None):
     name = str(name or "").strip()
     if not 1 <= len(name) <= 60 or any(ord(c) < 32 for c in name):
         raise DraftError("Send a folder name between 1 and 60 characters on one line.")
+    if name.casefold() in {"uncategorized", "uncategorized products", "unassigned", "unassigned products"}:
+        raise DraftError("Choose a brand or service name. The unassigned list is admin-only.")
     if any(cid != skip and f["name"].casefold() == name.casefold()
            for cid, f in draft["folders"].items()):
         raise DraftError("A folder with this name already exists.")
@@ -411,7 +417,7 @@ def reset_draft(shop, expected_revision):
 
 
 def _folder_name(shop, draft, cid):
-    return "Uncategorized" if cid == shop.DEFAULT_CATEGORY_ID else draft["folders"][cid]["name"]
+    return "Unassigned" if cid == shop.DEFAULT_CATEGORY_ID else draft["folders"][cid]["name"]
 
 
 def _folder_id(shop, draft, key):
@@ -465,12 +471,14 @@ def home(shop):
     text = ("🗂 <b>FOLDER MANAGEMENT</b>\n\n"
             f"Live: <b>{live_status}</b>\n{dirty}\nFolders: <b>{len(draft['folder_order'])}</b>\n"
             f"Products: <b>{sum(map(len, draft['lists'].values()))}</b>\n"
-            f"Uncategorized: <b>{len(draft['lists'][root])}</b>\n\n"
-            "Draft edits do not affect customers until you publish.")
+            f"Unassigned: <b>{len(draft['lists'][root])}</b>\n\n"
+            "Draft edits do not affect customers until you publish. Unassigned products are admin-only.")
+    if active and active["lists"][root]:
+        text += f"\n⚠️ {len(active['lists'][root])} product(s) are not yet listed in the new customer design. Assign and publish them."
     rows = [
         [button("➕ Create Folder", "create")],
         [button("📂 Manage Folders", "folders", 0), button("↕ Reorder Folders", "positions", 0)],
-        [button("📦 Uncategorized Products", "products", token(root), 0)],
+        [button("📦 Unassigned Products", "products", token(root), 0)],
         [button("👁 Preview Customer Menu", "preview", 0)],
         [button("✅ Publish New Design", "publish")],
         [button("↩ Reset Draft", "reset")],
@@ -492,7 +500,7 @@ def release_panel(shop, d, nonce, *, revert=False):
     hidden_products = sum(len(d["lists"][cid]) for cid in hidden)
     text = ("✅ <b>PUBLISH NEW DESIGN?</b>\n\n"
             f"Visible folders: {len(visible)}\nHidden folders: {len(hidden)} ({hidden_products} configured products)\n"
-            f"Uncategorized products: {len(d['lists'][root])}\n"
+            f"Unassigned products: {len(d['lists'][root])}\n"
             f"Total configured products: {sum(map(len, d['lists'].values()))}\n\n"
             "Customers will see the draft layout. Prices, stock, product IDs, payments and orders stay unchanged. "
             "Disabled products stay unavailable. Hidden folders are removed from browsing, not from existing orders or direct product links.")
@@ -585,7 +593,7 @@ def product_position_panel(shop, d, cid, item):
         rows.append([button("⬇ Move Down", "productstep", key, ik, 1)])
     rows += [[button("🔢 Move to Position", "productexact", key, ik)]]
     if cid != shop.DEFAULT_CATEGORY_ID:
-        rows += [[button("➖ Move to Uncategorized", "productremove", key, ik, d["revision"])]]
+        rows += [[button("➖ Move to Unassigned", "productremove", key, ik, d["revision"])]]
     rows += [[button("⬅ Products", "products", key, index // PAGE_SIZE)]]
     return (f"📦 <b>{escape(_item_name(shop, item))}</b>\n\n"
             f"Folder: {escape(_folder_name(shop, d, cid))}\n"
@@ -628,14 +636,13 @@ def selection_panel(shop, d, session):
 
 
 _COPY = {
-    "en": ("Products", "Choose a product folder:", "Uncategorized Products", "No packages available."),
-    "es": ("Productos", "Elige una carpeta de productos:", "Productos sin categoría", "No hay paquetes disponibles."),
-    "ru": ("Товары", "Выберите папку товаров:", "Товары без категории", "Нет доступных пакетов."),
-    "tr": ("Ürünler", "Bir ürün klasörü seçin:", "Kategorisiz ürünler", "Kullanılabilir paket yok."),
-    "fr": ("Produits", "Choisissez un dossier de produits :", "Produits sans catégorie", "Aucun forfait disponible."),
-    "de": ("Produkte", "Wähle einen Produktordner:", "Produkte ohne Kategorie", "Keine Pakete verfügbar."),
+    "en": ("Products", "Choose a product folder:", "No packages available."),
+    "es": ("Productos", "Elige una carpeta de productos:", "No hay paquetes disponibles."),
+    "ru": ("Товары", "Выберите папку товаров:", "Нет доступных пакетов."),
+    "tr": ("Ürünler", "Bir ürün klasörü seçin:", "Kullanılabilir paket yok."),
+    "fr": ("Produits", "Choisissez un dossier de produits :", "Aucun forfait disponible."),
+    "de": ("Produkte", "Wähle einen Produktordner:", "Keine Pakete verfügbar."),
 }
-
 
 def _copy(shop, uid):
     return _COPY.get(shop.get_user_language(uid), _COPY["en"])
@@ -703,10 +710,9 @@ def _package_button(shop, item, original, uid, preview, styled):
 
 def design_panel(shop, d, user_id, category_id=None, page=0, *, preview=False, styled=True):
     """One layout for draft preview and live browsing, with safe fallback icons."""
-    title, choose_folder, uncategorized, empty = _copy(shop, user_id)
-    root = shop.DEFAULT_CATEGORY_ID
+    title, choose_folder, empty = _copy(shop, user_id)
     visible_folders = _visible_folder_ids(d)
-    if category_id not in {root, *visible_folders}:
+    if category_id not in visible_folders:
         category_id = None
     rows = []
     if category_id is None:
@@ -722,17 +728,18 @@ def design_panel(shop, d, user_id, category_id=None, page=0, *, preview=False, s
             label = prefix + short(f["name"], max(8, 25-len(prefix)))
             buttons.append(_design_button(shop, label, _route(preview, "folder", token(cid), 0), styled, style, custom))
         rows = [buttons[i:i+3] for i in range(0, len(buttons), 3)]
-        if _visible_packages(shop, d, user_id, root):
-            rows.append([_design_button(shop, f"📦 {uncategorized}", _route(preview, "folder", token(root), 0), styled, "primary")])
         rows += _design_nav(shop, user_id, preview, "root", page, pages)
         end_data = _route(True, "home") if preview else "user_back_to_dashboard"
         end_label = "⬅ Folder Management" if preview else f"🏠 {shop.t(user_id, 'back_to_menu')}"
         rows.append([_design_button(shop, end_label, end_data, styled, None if preview else "danger")])
         text = f"🛍 <b>{escape(title.upper() if preview else title)}{' — DRAFT PREVIEW' if preview else ''}</b>\n\n{escape(choose_folder)}"
-        if not visible_folders and not _visible_packages(shop, d, user_id, root):
+        if not visible_folders:
             text += f"\n{escape(empty)}"
         if preview:
             text += "\nPreview only; customers still see the currently published shop."
+            pending = len(d["lists"][shop.DEFAULT_CATEGORY_ID])
+            if pending:
+                text += f"\n⚠️ {pending} unassigned product(s) are omitted. Assign them before publishing."
         else:
             flash = shop.render_flash_deal_banner(user_id)
             if flash:
@@ -747,8 +754,8 @@ def design_panel(shop, d, user_id, category_id=None, page=0, *, preview=False, s
         rows.append([_design_button(shop, f"⬅ {title}", _route(preview, "root", origin), styled, "primary")])
         if not preview:
             rows.append([_design_button(shop, f"🏠 {shop.t(user_id, 'back_to_menu')}", "user_back_to_dashboard", styled, "danger")])
-        folder_name = uncategorized if category_id == root else d["folders"][category_id]["name"]
-        icon = "📦" if category_id == root else shop._category_normal_icon_text(d["folders"][category_id])
+        folder_name = d["folders"][category_id]["name"]
+        icon = shop._category_normal_icon_text(d["folders"][category_id])
         text = f"{escape(icon)} <b>{escape(folder_name)}</b>\n\n"
         if preview:
             text += f"{len(packets)} visible packages. Prices and stock reflect current product records.\nPreview only; purchasing is disabled."
@@ -776,7 +783,7 @@ def resolve_live_route(shop, data):
             return None, max(0, int(args[0]))
         if action == "folder" and len(args) == 2:
             cid = _folder_id(shop, d, args[0])
-            if cid == shop.DEFAULT_CATEGORY_ID or cid in _visible_folder_ids(d):
+            if cid in _visible_folder_ids(d):
                 return cid, max(0, int(args[1]))
     except (ValueError, TypeError):
         pass
@@ -933,7 +940,7 @@ async def callback(shop, update, context):
                 raise DraftError("Folder not found. Open Folder Management again.")
             root = shop.DEFAULT_CATEGORY_ID
             if action not in {"products", "productpos", "productstep", "productexact", "previewfolder"} and cid == root:
-                raise DraftError("Uncategorized cannot be renamed or deleted.")
+                raise DraftError("Unassigned cannot be renamed or deleted.")
             key = token(cid)
             if action == "manage":
                 panel = manage_panel(shop, d, cid)
@@ -952,13 +959,13 @@ async def callback(shop, update, context):
                 panel = folder_position_panel(shop, layout(shop), cid)
             elif action == "delete":
                 panel = (f"🗑 <b>DELETE DRAFT FOLDER?</b>\n\n{escape(_folder_name(shop,d,cid))}\n"
-                         f"{len(d['lists'][cid])} products will return to Uncategorized in the draft. No products will be deleted.",
+                         f"{len(d['lists'][cid])} products will return to Unassigned in the draft. No products will be deleted.",
                          markup([[button("✅ Delete Folder", "deleteyes", key, d["revision"])],
                                  [button("⬅ Cancel", "manage", key)]]))
             elif action == "deleteyes":
                 count = delete_folder(shop, cid, int(args[1]))
                 txt, kb = folders_panel(shop, layout(shop), 0)
-                panel = (f"✅ Draft folder deleted; {count} product(s) moved to Uncategorized.\n\n{txt}", kb)
+                panel = (f"✅ Draft folder deleted; {count} product(s) moved to Unassigned.\n\n{txt}", kb)
             elif action in {"add", "remove"}:
                 session = {"folder": cid, "mode": action, "nonce": secrets.token_hex(5),
                            "revision": d["revision"], "selected": [], "query": "", "page": 0}
