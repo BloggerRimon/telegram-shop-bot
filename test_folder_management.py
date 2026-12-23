@@ -276,7 +276,8 @@ def test_preview_grid_callbacks_never_purchase_and_hidden_folders_omitted(catalo
     d = fd.layout(bot)
     _, kb = fd.preview_root(bot, d, f.user_id, 0)
     rows = kb.inline_keyboard
-    assert [len(r) for r in rows[:2]] == [3, 3]
+    assert [len(r) for r in rows[:3]] == [1, 3, 2]
+    assert "ChatGPT Codex Token" in rows[0][0].text
     assert "Claude Token" not in str(kb.to_dict())
     assert all(b.callback_data.startswith("fd:") and len(b.callback_data.encode()) <= 64
                for b in keyboard_buttons(kb))

@@ -6,13 +6,14 @@ controls remain available and continue to edit the original catalog.
 ## Organize the draft
 
 - Create a folder with a name and normal emoji or Telegram custom emoji.
+- An existing live folder’s saved normal or custom/animated emoji can be applied separately via **Apply Emoji to Live**, then tap the preview button. The actual Telegram custom icon is previewed before confirmation; if rejected, no live change is made. Other draft edits remain unpublished. A new folder still requires Publish New Design.
 - Rename folders, edit the emoji, show/hide, delete, reorder, and bulk add or
   remove existing local and API products using search and multiple pages.
 - Set a folder or package to an exact position or move it up/down. The grid
   follows the configured order left to right, then top to bottom.
 - Removing products or deleting draft folders returns the item references to
   Unassigned, an admin-only list. It never deletes actual products.
-- Preview the 3-column folder grid and full-width package rows with current
+- Preview the adaptive 1-, 2- or 3-column folder grid and full-width package rows with current
   prices, stock and availability. Preview has no purchase or notify callbacks.
 - Reset Draft copies the currently published design, or the original layout
   when the new design is not active.
@@ -37,7 +38,7 @@ with confirmation switches back to the legacy menu and preserves the draft.
 
 ## Customer browsing
 
-The root uses three folder buttons per row, up to 24 folders per page. There is
+The root uses one, two or three folder buttons per row depending on the display width of adjacent folder names, preserving order and using the full configured names. Long folder names receive a full-width row, up to 24 folders per page. There is
 no Uncategorized or Unassigned customer folder, even if new products are added
 after publication. Packages
 use full-width rows, 15 per page, from the original local/API catalog. Existing

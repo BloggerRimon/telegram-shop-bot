@@ -11,7 +11,7 @@ from telegram.error import BadRequest
 import bot
 import folder_management as fd
 from test_folder_management import (catalog, callback_update, click, current_keyboard,
-                                   key, keyboard_buttons, snapshot_live, REAL_STRICT_SAVE)
+                                   key, keyboard_buttons, snapshot_live, text_update, REAL_STRICT_SAVE)
 
 
 @pytest.fixture(autouse=True)
@@ -117,10 +117,12 @@ def test_root_grid_and_folder_package_callbacks_match_original(catalog):
     fd.move_folder(bot, cid, 1)
     publish()
     root = open_shop(f)["reply_markup"]
-    assert len(root.inline_keyboard[0]) == 3
-    assert "Gemini" in root.inline_keyboard[0][0].text
-    assert "Codex" in root.inline_keyboard[0][1].text
-    assert root.inline_keyboard[0][2].to_dict()["icon_custom_emoji_id"] == "1234567890"
+    folder_buttons = [b for b in keyboard_buttons(root) if b.callback_data.startswith("fl:folder:")]
+    assert len(folder_buttons) == 3
+    assert "Gemini" in folder_buttons[0].text
+    assert "ChatGPT Codex Token" in folder_buttons[1].text
+    assert folder_buttons[2].to_dict()["icon_custom_emoji_id"] == "1234567890"
+    assert any(len(row) == 1 and "ChatGPT Codex Token" in row[0].text for row in root.inline_keyboard)
     q = click_live(f, root.inline_keyboard[0][0].callback_data)
     packages = current_keyboard(q)
     assert packages.inline_keyboard[0][0].callback_data == "shop_buy_first"
@@ -240,7 +242,10 @@ def test_pagination_and_back_to_source_folder(catalog):
         f.add_local(f"extra{i}", f"Item {i}", 1, category_id="codex")
     publish()
     root = open_shop(f)["reply_markup"]
-    assert [len(row) for row in root.inline_keyboard[:8]] == [3] * 8
+    folders = [b for b in keyboard_buttons(root) if b.callback_data.startswith("fl:folder:")]
+    assert len(folders) == 24
+    assert all(len(row) <= 3 for row in root.inline_keyboard)
+    assert any(len(row) == 3 for row in root.inline_keyboard)
     page2 = click_live(f, key(root, "Next"))
     assert "2/2" in str(current_keyboard(page2).to_dict())
     packages = click_live(f, "fl:folder:" + fd.token("codex") + ":1")
@@ -424,3 +429,103 @@ def test_live_folder_disappears_when_last_product_is_disabled_and_returns_on_rea
     assert bot.folder_design_live == release
     bot.PRODUCTS["second"]["hidden"] = False
     assert "Codex" in str(open_shop(f)["reply_markup"].to_dict())
+
+def test_adaptive_folder_rows_full_names_custom_icon_and_order(catalog):
+    f, _ = catalog
+    cid = assign_root()
+    fd.edit_folder(bot, cid, name="A" * 60)
+    for name in ["ChatGPT", "Gemini", "Grok", "Adobe Express", "Google Voice", "Netflix"]:
+        brand = fd.create_folder(bot, name, "✨")
+        f.add_local(brand, name, 1)
+        fd.move_products(bot, brand, ["product:" + brand])
+    publish()
+    d = fd.active_layout(bot)
+    text, kb = fd.design_panel(bot, d, f.user_id)
+    names = [d["folders"][cid]["name"] for cid in fd._visible_folder_ids(d)]
+    entries = [b for b in keyboard_buttons(kb) if b.callback_data.startswith("fl:folder:")]
+    assert [b.callback_data for b in entries] == [f"fl:folder:{fd.token(cid)}:0" for cid in fd._visible_folder_ids(d)]
+    assert all(name in b.text for name, b in zip(names, entries))
+    assert "A" * 60 in text
+    assert any(len(r) == 1 and "ChatGPT Codex Token" in r[0].text for r in kb.inline_keyboard)
+    assert any(len(r) == 3 and all(name in b.text for name,b in zip(["ChatGPT","Gemini","Grok"],r)) for r in kb.inline_keyboard)
+    assert any(len(r) == 2 and "Adobe Express" in r[0].text and "Google Voice" in r[1].text for r in kb.inline_keyboard)
+    plain = fd.design_panel(bot, d, f.user_id, styled=False)[1]
+    assert [[b.callback_data for b in r] for r in kb.inline_keyboard] == [[b.callback_data for b in r] for r in plain.inline_keyboard]
+
+
+def test_apply_emoji_only_preserves_other_draft_and_catalog_changes(catalog):
+    f, _ = catalog
+    assign_root()
+    publish()
+    original = copy.deepcopy(bot.folder_design_live)
+    live_catalog = snapshot_live()
+    fd.edit_folder(bot, "codex", name="Pending rename", icon="✨", icon_custom_emoji_id="987654321")
+    fd.edit_folder(bot, "claude", visible=False)
+    fd.move_folder(bot, "codex", 3)
+    draft = copy.deepcopy(bot.folder_design_draft)
+    q = click(f, f"fd:manage:{fd.token('codex')}")
+    assert "Custom / animated" in q.edit_message_text.await_args.kwargs["text"]
+    assert "Emoji changes pending: Pending rename" in fd.home(bot)[0]
+    q = click(f, key(current_keyboard(q), "Apply Emoji to Live"))
+    confirm = current_keyboard(q).inline_keyboard[0][0]
+    assert confirm.to_dict()["icon_custom_emoji_id"] == "987654321"
+    assert confirm.callback_data.startswith("fd:emojiyes:")
+    q = click(f, confirm.callback_data)
+    assert "Folder emoji updated in the live shop" in q.edit_message_text.await_args.kwargs["text"]
+    actual = copy.deepcopy(bot.folder_design_live)
+    assert actual.pop("release_id") != original.pop("release_id")
+    original["layout"]["folders"]["codex"].update(icon="✨", icon_custom_emoji_id="987654321")
+    assert actual == original
+    assert bot.folder_design_draft == draft
+    assert snapshot_live() == live_catalog
+    button = next(b for b in keyboard_buttons(open_shop(f)["reply_markup"]) if "Codex Token" in b.text)
+    assert button.text == "ChatGPT Codex Token"
+    assert button.to_dict()["icon_custom_emoji_id"] == "987654321"
+    q = click(f, confirm.callback_data)
+    assert "changed" in q.edit_message_text.await_args.kwargs["text"]
+
+
+def test_rejected_custom_emoji_preview_cannot_apply(catalog):
+    f, _ = catalog
+    assign_root()
+    publish()
+    fd.edit_folder(bot, "codex", icon="✨", icon_custom_emoji_id="987654321")
+    original = copy.deepcopy(bot.folder_design_live)
+    q = click(f, f"fd:manage:{fd.token('codex')}")
+    u = callback_update(f, key(current_keyboard(q), "Apply Emoji to Live"))
+    u.callback_query.edit_message_text.side_effect = [BadRequest("Invalid button icon"), None]
+    asyncio.run(bot.handle_callback(u, SimpleNamespace()))
+    assert "Telegram rejected" in u.callback_query.edit_message_text.await_args.kwargs["text"]
+    assert not any(b.callback_data.startswith("fd:emojiyes:") for b in keyboard_buttons(current_keyboard(u.callback_query)))
+    assert bot.folder_design_live == original
+
+
+def test_apply_emoji_save_failure_rolls_back(catalog):
+    _, save = catalog
+    assign_root()
+    publish()
+    fd.edit_folder(bot, "codex", icon="✨", icon_custom_emoji_id="987654321")
+    original = copy.deepcopy(bot.folder_design_live)
+    save.side_effect = OSError("fake outage")
+    with pytest.raises(fd.DraftError, match="Previous emoji restored"):
+        fd.apply_folder_emoji(bot, "codex", fd.layout(bot)["revision"], fd.token(original["release_id"]))
+    assert bot.folder_design_live == original
+
+def test_custom_message_entity_edit_then_scoped_live_confirmation(catalog):
+    f, _ = catalog
+    assign_root()
+    publish()
+    q = click(f, f"fd:manage:{fd.token('codex')}")
+    click(f, key(current_keyboard(q), "Edit Emoji"))
+    u = text_update(f, "✨")
+    u.message.entities = [SimpleNamespace(type="custom_emoji", offset=0, length=1, custom_emoji_id="987654321")]
+    asyncio.run(bot.handle_text(u, SimpleNamespace()))
+    assert fd.layout(bot)["folders"]["codex"]["icon_custom_emoji_id"] == "987654321"
+    assert not fd.active_layout(bot)["folders"]["codex"].get("icon_custom_emoji_id")
+    kb = u.message.reply_text.await_args.kwargs["reply_markup"]
+    assert "Apply Emoji to Live" in str(kb)
+    q = click(f, key(kb, "Apply Emoji to Live"))
+    confirm = current_keyboard(q).inline_keyboard[0][0]
+    assert confirm.text == "ChatGPT Codex Token"
+    click(f, confirm.callback_data)
+    assert fd.active_layout(bot)["folders"]["codex"]["icon_custom_emoji_id"] == "987654321"

@@ -10,6 +10,7 @@ import copy
 import hashlib
 import json
 import secrets
+import unicodedata
 from html import escape
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -368,6 +369,52 @@ def edit_folder(shop, cid, **changes):
     mutate(shop, op)
 
 
+def _emoji_fields(shop, folder):
+    return (shop._category_normal_icon_text(folder), shop._category_custom_emoji_id(folder) or "")
+
+
+def _emoji_release(shop, draft, cid):
+    """Return the stored live snapshot only for an existing published folder."""
+    release = restore_published(shop.folder_design_live)
+    if (not release or cid not in release["layout"]["folders"]
+            or cid not in draft["folders"]):
+        return None
+    return release
+
+
+def apply_folder_emoji(shop, cid, expected_revision, expected_release):
+    """Apply only the icon fields of one existing folder; never publish other draft edits."""
+    with shop.topup_credit_lock, shop.shop_order_lock:
+        d = layout(shop)
+        release = _emoji_release(shop, d, cid)
+        if (not release or d["revision"] != expected_revision
+                or token(release["release_id"]) != expected_release):
+            raise DraftError("The draft or live design changed. Open Edit Emoji again.")
+        live_folder = release["layout"]["folders"][cid]
+        icon, custom = _emoji_fields(shop, d["folders"][cid])
+        if _emoji_fields(shop, live_folder) == (icon, custom):
+            return
+        # Use the original saved snapshot, not a reconciled layout: no
+        # membership, order, name or visibility change can slip into this save.
+        old = copy.deepcopy(shop.folder_design_live)
+        replacement = copy.deepcopy(old)
+        saved_folder = replacement["layout"]["folders"][cid]
+        saved_folder["icon"] = icon
+        if custom:
+            saved_folder["icon_custom_emoji_id"] = custom
+        else:
+            saved_folder.pop("icon_custom_emoji_id", None)
+        replacement["release_id"] = secrets.token_hex(12)
+        shop.folder_design_live.clear()
+        shop.folder_design_live.update(replacement)
+        try:
+            shop.save_bot_state_strict()
+        except Exception as exc:
+            shop.folder_design_live.clear()
+            shop.folder_design_live.update(old)
+            raise DraftError("Could not save the live emoji. Previous emoji restored; please retry.") from exc
+
+
 def move_products(shop, cid, selected, *, remove=False, expected_revision=None):
     selected = set(selected)
     root = shop.DEFAULT_CATEGORY_ID
@@ -507,6 +554,14 @@ def home(shop):
     unpublished = _active_items(shop, active["lists"][root]) if active else []
     if unpublished:
         text += f"\n⚠️ {len(unpublished)} product(s) are not yet listed in the new customer design. Assign and publish them."
+    release = restore_published(shop.folder_design_live)
+    if release:
+        published_folders = release["layout"]["folders"]
+        pending_emojis = [draft["folders"][cid]["name"] for cid in draft["folder_order"]
+                          if cid in published_folders and
+                          _emoji_fields(shop, draft["folders"][cid]) != _emoji_fields(shop, published_folders[cid])]
+        if pending_emojis:
+            text += "\n🎨 Emoji changes pending: " + ", ".join(escape(name) for name in pending_emojis)
     rows = [
         [button("➕ Create Folder", "create")],
         [button("📂 Manage Folders", "folders", 0), button("↕ Reorder Folders", "positions", 0)],
@@ -564,13 +619,22 @@ def manage_panel(shop, d, cid):
     f = d["folders"][cid]
     items = d["lists"][cid]
     local = sum(i.startswith("product:") for i in items)
-    text = (f"{escape(f['icon'])} <b>{escape(f['name'])}</b>\n\n"
+    icon, custom = _emoji_fields(shop, f)
+    release = _emoji_release(shop, d, cid)
+    pending = bool(release and _emoji_fields(shop, release["layout"]["folders"][cid]) != (icon, custom))
+    status = ("Saved in draft — apply to live below" if pending else
+              "Matches live emoji" if release else "Draft only — publish the new folder first")
+    text = (f"{escape(icon)} <b>{escape(f['name'])}</b>\n\n"
             f"Position: {d['folder_order'].index(cid) + 1}\n"
             f"Products: {len(items)} ({local} local, {len(items)-local} API)\n"
-            f"Visibility: {'Visible' if f['visible'] else 'Hidden'}\n\nDraft only.")
+            f"Visibility: {'Visible' if f['visible'] else 'Hidden'}\n"
+            f"Emoji: {'Custom / animated' if custom else 'Normal'}\n"
+            f"Emoji status: {status}\n\nOther folder changes remain draft only.")
     key = token(cid)
-    return text, markup([
-        [button("✏ Rename", "rename", key), button("😀 Edit Emoji", "icon", key)],
+    rows = [[button("✏ Rename", "rename", key), button("😀 Edit Emoji", "icon", key)]]
+    if pending:
+        rows.append([button("✅ Apply Emoji to Live", "emojipreview", key, d["revision"], token(release["release_id"]))])
+    return text, markup(rows + [
         [button("➕ Add Products", "add", key)],
         [button("📋 View Products", "products", key, 0), button("➖ Remove Products", "remove", key)],
         [button("↕ Reorder Products", "products", key, 0)],
@@ -707,6 +771,48 @@ def _design_nav(shop, uid, preview, action, page, pages, *args):
     return [row]
 
 
+def _folder_width(name):
+    # Conservative display-width estimate, independent of normal/custom icon:
+    # deduplicate combining marks and reserve icon space for all buttons.
+    return sum(0 if unicodedata.combining(ch) or ch in "️︎‍" else
+               2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
+               for ch in str(name))
+
+
+def _folder_rows(buttons, names):
+    """Choose up to 3 equal-width Telegram buttons per row without reordering."""
+    counts = [3 if _folder_width(name) <= 9 else
+              2 if _folder_width(name) <= 14 else 1 for name in names]
+    rows = []
+    index = 0
+    while index < len(buttons):
+        size = next(n for n in (3, 2, 1)
+                    if index + n <= len(buttons) and min(counts[index:index+n]) >= n)
+        rows.append(buttons[index:index+size])
+        index += size
+    return rows
+
+
+def emoji_preview_panel(shop, d, cid, revision, release_token, *, styled=True):
+    release = _emoji_release(shop, d, cid)
+    if (not release or d["revision"] != revision or token(release["release_id"]) != release_token):
+        raise DraftError("The draft or live design changed. Open Edit Emoji again.")
+    folder = d["folders"][cid]
+    live_name = release["layout"]["folders"][cid]["name"]
+    icon, custom = _emoji_fields(shop, folder)
+    cancel = [button("⬅ Cancel", "manage", token(cid))]
+    if custom and not styled:
+        return ("⚠️ Telegram rejected the custom emoji preview. No live changes were made. "
+                "Check the bot owner's Telegram Premium/custom emoji eligibility, or choose another emoji.", markup([cancel]))
+    callback = PREFIX + f"emojiyes:{token(cid)}:{revision}:{release_token}"
+    confirm = _design_button(shop, ("✅ Apply " if not custom else "") + ("" if custom else icon + " ") + live_name, callback, styled, "success", custom)
+    if custom and confirm.to_dict().get("icon_custom_emoji_id") != custom:
+        return emoji_preview_panel(shop, d, cid, revision, release_token, styled=False)
+    return ("😀 <b>APPLY FOLDER EMOJI?</b>\n\n"
+            f"{escape(live_name)}\nTap the preview button below to apply only this emoji to the live folder. "
+            "Other draft changes, products and folder positions will stay unchanged.", markup([[confirm], cancel]))
+
+
 def _visible_folder_ids(d):
     return [cid for cid in d["folder_order"] if d["folders"][cid]["visible"]
             and d["lists"][cid]]
@@ -762,9 +868,9 @@ def design_panel(shop, d, user_id, category_id=None, page=0, *, preview=False, s
             style = "danger" if statuses and all(v == "danger" for v in statuses) else None
             custom = shop._category_custom_emoji_id(f) if styled else None
             prefix = "" if custom else shop._category_normal_icon_text(f) + " "
-            label = prefix + short(f["name"], max(8, 25-len(prefix)))
+            label = prefix + f["name"]
             buttons.append(_design_button(shop, label, _route(preview, "folder", token(cid), 0), styled, style, custom))
-        rows = [buttons[i:i+3] for i in range(0, len(buttons), 3)]
+        rows = _folder_rows(buttons, [d["folders"][cid]["name"] for cid in batch])
         rows += _design_nav(shop, user_id, preview, "root", page, pages)
         end_data = _route(True, "home") if preview else "user_back_to_dashboard"
         end_label = "⬅ Folder Management" if preview else f"🏠 {shop.t(user_id, 'back_to_menu')}"
@@ -772,8 +878,13 @@ def design_panel(shop, d, user_id, category_id=None, page=0, *, preview=False, s
         text = f"🛍 <b>{escape(title.upper() if preview else title)}{' — DRAFT PREVIEW' if preview else ''}</b>\n\n{escape(choose_folder)}"
         if not visible_folders:
             text += f"\n{escape(empty)}"
+        oversized = [d["folders"][cid]["name"] for cid in batch if _folder_width(d["folders"][cid]["name"]) > 34]
+        if oversized:
+            text += "\n\n" + "\n".join(escape(name) for name in oversized)
         if preview:
             text += "\nPreview only; customers still see the currently published shop."
+            if not styled and any(shop._category_custom_emoji_id(d["folders"][cid]) for cid in batch):
+                text += "\n⚠️ Plain-icon fallback: Telegram did not accept the styled preview."
             pending = len(_active_items(shop, d["lists"][shop.DEFAULT_CATEGORY_ID]))
             if pending:
                 text += f"\n⚠️ {pending} unassigned product(s) are omitted. Assign them before publishing."
@@ -981,6 +1092,13 @@ async def callback(shop, update, context):
             key = token(cid)
             if action == "manage":
                 panel = manage_panel(shop, d, cid)
+            elif action == "emojipreview":
+                panel = emoji_preview_panel(shop, d, cid, int(args[1]), args[2])
+                fallback = emoji_preview_panel(shop, d, cid, int(args[1]), args[2], styled=False)
+            elif action == "emojiyes":
+                apply_folder_emoji(shop, cid, int(args[1]), args[2])
+                txt, kb = manage_panel(shop, layout(shop), cid)
+                panel = ("✅ Folder emoji updated in the live shop. Other draft changes remain unpublished.\n\n" + txt, kb)
             elif action in {"rename", "icon", "folderexact"}:
                 _set_step(shop, uid, action, folder=cid, revision=d["revision"])
                 prompt = {"rename": "Send the new folder name.", "icon": "Send one normal or Telegram custom emoji.",
@@ -1076,7 +1194,7 @@ async def handle_input(shop, update, context, *, sticker=False):
                 edit_folder(shop, cid, icon=icon, icon_custom_emoji_id=custom)
             _set_step(shop, uid)
             txt, kb = manage_panel(shop, layout(shop), cid)
-            panel = ("✅ Folder saved in draft.\n\n" + txt, kb)
+            panel = ("✅ Folder emoji saved in draft. To update an existing live folder, choose Apply Emoji to Live below. New folders require Publish New Design.\n\n" + txt, kb)
         elif action == "rename":
             edit_folder(shop, cid, name=text)
             _set_step(shop, uid)
