@@ -23,8 +23,8 @@ A deployment of this code does **not** activate the new customer design. Old
 state has no published layout, so the original customer menu stays active.
 Existing draft state is loaded unchanged and reconciled with current product
 identities. After reviewing the preview, choose **Publish New Design**, review
-folder and product counts, then **Confirm Publish**. Every configured local and mapped API product must belong to a named service folder before publishing; the unassigned list is never visible to customers. The private admin-only,
-single-use confirmation is invalidated by a draft or catalog layout change.
+folder and product counts, then **Confirm Publish**. Every active local and mapped API product must belong to a named service folder before publishing. Paused and unlisted products move to the private Unassigned list in the draft, without deleting products or changing API mappings. Stock-out/Notify products remain active. The draft review counts active products separately; inactive unassigned products do not block publication. The unassigned list is never visible to customers. The private admin-only,
+single-use confirmation is invalidated by a draft, catalog layout or product visibility change.
 If the original catalog changed, the review explicitly warns that the draft
 layout takes precedence for existing assignments. A failed save restores the
 previous in-memory draft and active design and reports an error.
@@ -50,7 +50,7 @@ are retried if rejected. The visible-folder order and membership are identical
 in preview and the published design, subject to customer-specific pricing and
 current availability.
 
-Hidden folders are excluded from browsing; this is not a product disable or
+Empty folders and folders with no active packages are omitted from browsing and preview. Hidden folders are excluded from browsing; this is not a product disable or
 revocation of old purchase links. The original availability controls still
 apply to product callbacks. New catalog records are included using their
 legacy category if already present in the published design. Records without a

@@ -192,14 +192,31 @@ def active_layout(shop):
         published = restore_published(shop.folder_design_live)
         if not published:
             return None
-        return _reconcile(shop, published["layout"], live_layout(shop), import_new_folders=False)
+        return _active_draft(shop, _reconcile(shop, published["layout"], live_layout(shop), import_new_folders=False))
 
 
 def layout(shop):
     with shop.shop_order_lock:
         live = live_layout(shop)
         saved = restore(shop.folder_design_draft)
-        return _reconcile(shop, saved or active_layout(shop) or _new_draft(live), live)
+        draft = _reconcile(shop, saved or active_layout(shop) or _new_draft(live), live)
+        return _active_draft(shop, draft)
+
+
+def _active_draft(shop, draft):
+    """Keep paused references in the private root, not in service folders.
+
+    This projects current visibility without modifying original products or
+    supplier mappings. Stock is intentionally not a visibility criterion.
+    """
+    root = shop.DEFAULT_CATEGORY_ID
+    for cid in draft["folder_order"]:
+        listed = draft["lists"][cid]
+        active = _active_items(shop, listed)
+        active_set = set(active)
+        draft["lists"][root].extend(item for item in listed if item not in active_set)
+        draft["lists"][cid] = active
+    return draft
 
 
 def release_fingerprint(shop, draft=None):
@@ -209,6 +226,7 @@ def release_fingerprint(shop, draft=None):
     with shop.shop_order_lock:
         d = draft if draft is not None else layout(shop)
         return signature({"draft": d, "legacy": live_layout(shop),
+                          "enabled": sorted(_active_items(shop, [i for items in d["lists"].values() for i in items])),
                           "published": shop.folder_design_live})[:24]
 
 
@@ -225,9 +243,10 @@ def _validate_release(shop, draft):
     expected = {i for items in live_layout(shop)["lists"].values() for i in items}
     if len(assigned) != len(set(assigned)) or set(assigned) != expected:
         raise DraftError("Product assignments changed. Review the draft again.")
-    if draft["lists"][root]:
-        raise DraftError(f"{len(draft['lists'][root])} product(s) still need a folder. Assign every local and API product before publishing.")
-    enabled = {item for item in expected if (_item_info(shop, item) or {}).get("enabled")}
+    enabled = set(_active_items(shop, expected))
+    pending = enabled.intersection(draft["lists"][root])
+    if pending:
+        raise DraftError(f"{len(pending)} active product(s) still need a folder. Assign every active local and API product before publishing.")
     exposed = {item for cid in order if draft["folders"][cid]["visible"] for item in draft["lists"][cid]}
     if enabled and not enabled.intersection(exposed):
         raise DraftError("All available products would be hidden. Keep a populated folder visible.")
@@ -361,8 +380,10 @@ def move_products(shop, cid, selected, *, remove=False, expected_revision=None):
         eligible = set(lists[cid]) if remove else {
             item for key, items in lists.items() if key != cid for item in items
         }
+        if not remove:
+            eligible = set(_active_items(shop, eligible))
         if not selected <= eligible:
-            raise DraftError("Some selected products changed. Open the selection again.")
+            raise DraftError("Some selected products changed or are paused. Open the selection again.")
         dest = root if remove else cid
         ordered = [item for items in lists.values() for item in items if item in selected]
         for key in lists:
@@ -409,7 +430,7 @@ def reset_draft(shop, expected_revision):
     old = layout(shop)
     if old["revision"] != expected_revision:
         raise DraftError("The draft has changed. Confirm again.")
-    fresh = active_layout(shop) or _new_draft(live_layout(shop))
+    fresh = _active_draft(shop, active_layout(shop) or _new_draft(live_layout(shop)))
     fresh["base_signature"] = signature(live_layout(shop))
     # Keep revisions monotonic even after reset, invalidating old confirmations.
     fresh["revision"] = old["revision"] + 1
@@ -430,6 +451,12 @@ def _item_id(items, key):
 
 def _item_info(shop, item):
     return shop.store_position_record(item)
+
+
+def _active_items(shop, items):
+    # Same visibility predicates as the original local/API customer catalog.
+    # Active out-of-stock products remain eligible.
+    return [item for item in items if (_item_info(shop, item) or {}).get("enabled")]
 
 
 def _item_name(shop, item):
@@ -468,13 +495,18 @@ def home(shop):
     if draft["base_signature"] != signature(live_layout(shop)):
         dirty += "\n⚠️ Live catalog layout changed; review before publishing."
     live_status = "New folder design" if active else "Original design"
+    all_items = [i for items in draft["lists"].values() for i in items]
+    enabled = _active_items(shop, all_items)
+    pending = _active_items(shop, draft["lists"][root])
     text = ("🗂 <b>FOLDER MANAGEMENT</b>\n\n"
             f"Live: <b>{live_status}</b>\n{dirty}\nFolders: <b>{len(draft['folder_order'])}</b>\n"
-            f"Products: <b>{sum(map(len, draft['lists'].values()))}</b>\n"
-            f"Unassigned: <b>{len(draft['lists'][root])}</b>\n\n"
-            "Draft edits do not affect customers until you publish. Unassigned products are admin-only.")
-    if active and active["lists"][root]:
-        text += f"\n⚠️ {len(active['lists'][root])} product(s) are not yet listed in the new customer design. Assign and publish them."
+            f"Active products: <b>{len(enabled)}</b>\n"
+            f"Unassigned: <b>{len(pending)}</b>\n"
+            f"Inactive (admin only): <b>{len(all_items)-len(enabled)}</b>\n\n"
+            "Stock out / Notify products stay in their folders. Paused products are admin-only. Draft edits do not affect customers until you publish.")
+    unpublished = _active_items(shop, active["lists"][root]) if active else []
+    if unpublished:
+        text += f"\n⚠️ {len(unpublished)} product(s) are not yet listed in the new customer design. Assign and publish them."
     rows = [
         [button("➕ Create Folder", "create")],
         [button("📂 Manage Folders", "folders", 0), button("↕ Reorder Folders", "positions", 0)],
@@ -495,13 +527,17 @@ def release_panel(shop, d, nonce, *, revert=False):
                 "Customers will see the original catalog layout again. Your draft, products, stock and orders remain intact.",
                 markup([[button("✅ Confirm Restore", "releaseyes", nonce)], [button("⬅ Cancel", "home")]]))
     root = shop.DEFAULT_CATEGORY_ID
-    visible = [cid for cid in d["folder_order"] if d["folders"][cid]["visible"]]
+    visible = _visible_folder_ids(d)
     hidden = [cid for cid in d["folder_order"] if not d["folders"][cid]["visible"]]
-    hidden_products = sum(len(d["lists"][cid]) for cid in hidden)
+    hidden_products = sum(len(_active_items(shop, d["lists"][cid])) for cid in hidden)
+    all_items = [i for items in d["lists"].values() for i in items]
+    enabled = _active_items(shop, all_items)
+    pending = len(_active_items(shop, d["lists"][root]))
     text = ("✅ <b>PUBLISH NEW DESIGN?</b>\n\n"
-            f"Visible folders: {len(visible)}\nHidden folders: {len(hidden)} ({hidden_products} configured products)\n"
-            f"Unassigned products: {len(d['lists'][root])}\n"
-            f"Total configured products: {sum(map(len, d['lists'].values()))}\n\n"
+            f"Visible folders: {len(visible)}\nHidden folders: {len(hidden)} ({hidden_products} active products)\n"
+            f"Unassigned active products: {pending}\n"
+            f"Total active products: {len(enabled)}\n"
+            f"Inactive (admin only): {len(all_items)-len(enabled)}\n\n"
             "Customers will see the draft layout. Prices, stock, product IDs, payments and orders stay unchanged. "
             "Disabled products stay unavailable. Hidden folders are removed from browsing, not from existing orders or direct product links.")
     if d["base_signature"] != signature(live_layout(shop)):
@@ -600,15 +636,15 @@ def product_position_panel(shop, d, cid, item):
             f"Position: {index + 1}/{len(items)}"), markup(rows)
 
 
-def _eligible(d, cid, mode):
+def _eligible(shop, d, cid, mode):
     if mode == "remove":
         return list(d["lists"][cid])
-    return [item for key, items in d["lists"].items() if key != cid for item in items]
+    return _active_items(shop, [item for key, items in d["lists"].items() if key != cid for item in items])
 
 
 def selection_panel(shop, d, session):
     cid, mode = session["folder"], session["mode"]
-    choices = _eligible(d, cid, mode)
+    choices = _eligible(shop, d, cid, mode)
     q = session.get("query", "").casefold()
     if q:
         choices = [i for i in choices if q in _item_name(shop, i).casefold()]
@@ -672,7 +708,8 @@ def _design_nav(shop, uid, preview, action, page, pages, *args):
 
 
 def _visible_folder_ids(d):
-    return [cid for cid in d["folder_order"] if d["folders"][cid]["visible"]]
+    return [cid for cid in d["folder_order"] if d["folders"][cid]["visible"]
+            and d["lists"][cid]]
 
 
 def _visible_packages(shop, d, uid, cid, styled=True):
@@ -737,7 +774,7 @@ def design_panel(shop, d, user_id, category_id=None, page=0, *, preview=False, s
             text += f"\n{escape(empty)}"
         if preview:
             text += "\nPreview only; customers still see the currently published shop."
-            pending = len(d["lists"][shop.DEFAULT_CATEGORY_ID])
+            pending = len(_active_items(shop, d["lists"][shop.DEFAULT_CATEGORY_ID]))
             if pending:
                 text += f"\n⚠️ {pending} unassigned product(s) are omitted. Assign them before publishing."
         else:
@@ -912,7 +949,7 @@ async def callback(shop, update, context):
             session = _session(shop, uid, d, args[0])
             cid = session["folder"]
             if action == "select":
-                item = _item_id(_eligible(d, cid, session["mode"]), args[1])
+                item = _item_id(_eligible(shop, d, cid, session["mode"]), args[1])
                 if not item:
                     raise DraftError("This product is no longer selectable.")
                 if item in session["selected"]:

@@ -63,7 +63,7 @@ def test_publish_two_step_preserves_all_original_records(catalog):
     q = click(f, "fd:publish")
     assert not bot.folder_design_live
     confirmation = key(current_keyboard(q), "Confirm Publish")
-    assert "Total configured products: 4" in q.edit_message_text.await_args.kwargs["text"]
+    assert "Total active products: 4" in q.edit_message_text.await_args.kwargs["text"]
     q = click(f, confirmation)
     assert "New customer design published" in q.edit_message_text.await_args.kwargs["text"]
     assert fd.active_layout(bot)["lists"][cid] == ["product:first", bot.api_product_shop_order_item("gemini-api", "seller_2")]
@@ -233,7 +233,9 @@ def test_pagination_and_back_to_source_folder(catalog):
     f, _ = catalog
     assign_root()
     for i in range(25):
-        fd.create_folder(bot, f"Brand {i}", "📁")
+        cid = fd.create_folder(bot, f"Brand {i}", "📁")
+        f.add_local(f"brand{i}", f"Brand item {i}", 1)
+        fd.move_products(bot, cid, [f"product:brand{i}"])
     for i in range(20):
         f.add_local(f"extra{i}", f"Item {i}", 1, category_id="codex")
     publish()
@@ -361,3 +363,64 @@ def test_admin_cannot_create_generic_unassigned_customer_folder(catalog):
     for name in ["Uncategorized", "Unassigned", "Uncategorized Products", "Unassigned Products"]:
         with pytest.raises(fd.DraftError, match="brand or service"):
             fd.create_folder(bot, name, "📁")
+
+def test_active_only_draft_preserves_stock_out_local_and_api(catalog):
+    f, _ = catalog
+    cid = assign_root()
+    local = bot.PRODUCTS["first"]
+    local["display_stock"] = 0
+    api = bot.api_product_mappings[bot.seller_api_mapping_key("gemini-api", "seller_2")]
+    api["last_stock"] = 0
+    bot.PRODUCTS["second"]["enabled"] = False
+    bot.api_product_mappings[bot.seller_api_mapping_key("claude-api", "seller_3")]["enabled"] = False
+    before = snapshot_live()
+    d = fd.layout(bot)
+    assert d["lists"][cid] == ["product:first", bot.api_product_shop_order_item("gemini-api", "seller_2")]
+    assert d["lists"]["codex"] == d["lists"]["claude"] == []
+    assert set(d["lists"][bot.DEFAULT_CATEGORY_ID]) == {"product:second", bot.api_product_shop_order_item("claude-api", "seller_3")}
+    assert "Inactive (admin only): <b>2</b>" in fd.home(bot)[0]
+    assert "Unassigned: <b>0</b>" in fd.home(bot)[0]
+    with pytest.raises(fd.DraftError, match="paused"):
+        fd.move_products(bot, cid, ["product:second"])
+    assert "product:second" not in fd._eligible(bot, d, cid, "add")
+    preview = fd.preview_root(bot, d, f.user_id, 0)[1]
+    assert "Codex" not in str(preview.to_dict()) and "Claude" not in str(preview.to_dict())
+    publish()
+    assert snapshot_live() == before
+    assert open_shop(f)["reply_markup"].inline_keyboard[0][0].text.endswith("Gemini")
+    buttons = keyboard_buttons(open_shop(f, cid)["reply_markup"])
+    assert any(b.callback_data == "shop_notify_first" and "Notify" in b.text for b in buttons)
+    assert any((b.callback_data or "").startswith("api_shop_") and "Notify" in b.text for b in buttons)
+    assert fd.resolve_live_route(bot, f"fl:folder:{fd.token('codex')}:0") == (None, 0)
+
+
+def test_visibility_changes_invalidate_confirmation_and_reactivated_unassigned_blocks(catalog):
+    _, _ = catalog
+    bot.PRODUCTS["first"]["enabled"] = False
+    bot.api_product_mappings[bot.seller_api_mapping_key("gemini-api", "seller_2")]["enabled"] = False
+    fingerprint = fd.release_fingerprint(bot)
+    bot.PRODUCTS["first"]["enabled"] = True
+    with pytest.raises(fd.DraftError, match="changed"):
+        fd.publish(bot, fingerprint)
+    with pytest.raises(fd.DraftError, match="still need a folder"):
+        publish()
+    bot.PRODUCTS["first"]["enabled"] = False
+    publish()
+    bot.PRODUCTS["first"]["enabled"] = True
+    assert "1 product(s) are not yet listed" in fd.home(bot)[0]
+
+
+def test_live_folder_disappears_when_last_product_is_disabled_and_returns_on_reactivation(catalog):
+    f, _ = catalog
+    assign_root()
+    publish()
+    release = copy.deepcopy(bot.folder_design_live)
+    assert "Codex" in str(open_shop(f)["reply_markup"].to_dict())
+    bot.PRODUCTS["second"]["hidden"] = True
+    grid = open_shop(f)["reply_markup"].to_dict()
+    assert "Codex" not in str(grid)
+    assert open_shop(f, "codex")["reply_markup"].to_dict() == grid
+    assert current_keyboard(click_live(f, f"fl:folder:{fd.token('codex')}:0")).to_dict() == grid
+    assert bot.folder_design_live == release
+    bot.PRODUCTS["second"]["hidden"] = False
+    assert "Codex" in str(open_shop(f)["reply_markup"].to_dict())
