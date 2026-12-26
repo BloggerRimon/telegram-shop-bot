@@ -179,6 +179,210 @@ class DurableFlow(unittest.IsolatedAsyncioTestCase):
                 lookup.assert_not_called()
 
 
+    async def test_fast_poll_then_backoff(self):
+        order=self.order
+        with patch.object(d, "_lookup", side_effect=d.DanteError("not_found")), patch.object(d, "_submit", return_value=oresponse(order)),patch.object(d.time,"time",return_value=1000):
+            await d.advance(self.shop,self.bot,P,order)
+        self.assertEqual(order["dante_next_poll"],1005)
+        with patch.object(d, "_lookup", return_value=oresponse(order)),patch.object(d, "_submit") as submit,patch.object(d.time,"time",return_value=1100):
+            for _ in range(10):
+                await d.advance(self.shop,self.bot,P,order)
+            submit.assert_not_called()
+        self.assertEqual(order["dante_next_poll"],1130)
+        self.assertEqual(order["status"],"Processing")
+
+    async def test_known_order_missing_ref_falls_back_without_post(self):
+        order=self.order
+        order.update(seller_order_code="provider-order-42")
+        with patch.object(d,"_lookup",side_effect=[d.DanteError("not_found"),oresponse(order,"delivered")]) as lookup,patch.object(d,"_submit") as submit:
+            await d.advance(self.shop,self.bot,P,order)
+        self.assertEqual([call.args[1] for call in lookup.call_args_list],[order["dante_ref"],"provider-order-42"])
+        submit.assert_not_called()
+        self.assertEqual(order["status"],"Completed")
+
+    async def test_known_order_two_missing_reads_no_second_purchase(self):
+        self.order.update(seller_order_code="provider-order-42")
+        with patch.object(d,"_lookup",side_effect=d.DanteError("not_found")) as lookup,patch.object(d,"_submit") as submit:
+            await d.advance(self.shop,self.bot,P,self.order)
+        self.assertEqual(lookup.call_count,2)
+        submit.assert_not_called()
+        self.assertEqual(self.order["status"],"Processing")
+        self.assertEqual(self.order["dante_supplier_failures"],1)
+
+    async def test_delivered_before_payload_retains_ref_and_polls(self):
+        order=self.order
+        empty=oresponse(order,"processing")
+        empty.update(status="delivered",delivery=None)
+        with patch.object(d,"_lookup",side_effect=[empty,oresponse(order,"delivered")]),patch.object(d,"_submit") as submit:
+            await d.advance(self.shop,self.bot,P,order)
+            self.assertEqual(order["seller_order_code"],"provider-order-42")
+            self.assertEqual(order["status"],"Processing")
+            self.bot.send_message.assert_not_awaited()
+            await d.advance(self.shop,self.bot,P,order)
+            submit.assert_not_called()
+        self.assertEqual(order["status"],"Completed")
+        self.assertEqual(order["delivered_items"],["ONLY CUSTOMER DELIVERY"])
+
+    async def test_rate_limit_defers_no_submit(self):
+        with patch.object(d,"_lookup",side_effect=d.DanteError("rate_limited",uncertain=True)),patch.object(d,"_submit") as submit,patch.object(d.time,"time",return_value=1000):
+            await d.advance(self.shop,self.bot,P,self.order)
+        submit.assert_not_called()
+        self.assertGreaterEqual(self.order["dante_next_poll"],1030)
+
+    async def test_chunk_cursor_and_receipt_retry_without_resend(self):
+        order=self.order
+        delivered=oresponse(order,"processing")
+        delivered.update(status="delivered",delivery="A"*1800+"B"*10)
+        calls=[]
+        async def send(*args,**kwargs):
+            calls.append(args[1])
+            if len(calls) in (2,4):
+                raise RuntimeError("temporary Telegram connection")
+        self.bot.send_message.side_effect=send
+        with patch.object(d,"_lookup",return_value=delivered) as lookup,patch.object(d,"_submit") as submit:
+            await d.advance(self.shop,self.bot,P,order)
+            self.assertEqual(order["dante_delivered_parts"],1)
+            self.assertEqual(order["dante_state"],"delivery")
+            self.assertEqual(order["dante_delivery_failures"],1)
+            self.assertFalse(order.get("dante_admin_notice_pending"))
+            await d.advance(self.shop,self.bot,P,order)
+            self.assertEqual(order["dante_delivered_parts"],2)
+            self.assertEqual(order["dante_state"],"delivery")
+            await d.advance(self.shop,self.bot,P,order)
+            lookup.assert_called_once()
+            submit.assert_not_called()
+        self.assertEqual(calls.count("A"*1800),1)
+        self.assertEqual(calls.count("B"*10),2)
+        self.assertEqual(order["status"],"Completed")
+        self.assertTrue(order["dante_admin_notice_pending"])
+
+    async def test_telegram_retry_after_respected(self):
+        class RetryAfter(Exception):
+            retry_after=45
+        self.bot.send_message.side_effect=RetryAfter()
+        with patch.object(d,"_lookup",return_value=oresponse(self.order,"delivered")),patch.object(d.time,"time",return_value=1000):
+            await d.advance(self.shop,self.bot,P,self.order)
+        self.assertEqual(self.order["dante_next_poll"],1046)
+        self.assertEqual(self.order["status"],"Paid - Awaiting Delivery")
+
+    async def test_admin_formatter_and_per_admin_ack_retry(self):
+        order=self.order
+        order.update(product="Spotify Premium",unit_price=2.5,total=5.0)
+        with patch.object(d,"_lookup",return_value=oresponse(order,"delivered")):
+            await d.advance(self.shop,self.bot,P,order)
+        self.assertTrue(order["dante_admin_notice_pending"])
+        self.shop.ADMIN_IDS=[500,501]
+        self.shop.get_seller_api_provider=lambda _:P
+        sends=[]
+        async def send(*args, **kwargs):
+            recipient=kwargs["chat_id"]
+            sends.append(recipient)
+            if recipient==501 and sends.count(501)==1:
+                raise RuntimeError("mock admin network failure")
+        self.bot.send_message=AsyncMock(side_effect=send)
+        async def formatter(proxy,uid,o,mapping,qty,price,total,ref,count):
+            self.assertEqual(uid,200);self.assertEqual(o["id"],100)
+            self.assertEqual(mapping,{"provider_id":"seller_4","api_product_id":PID,"name":"Spotify Premium","api_cost":"1.5"})
+            self.assertEqual((qty,price,total,ref,count),(2,2.5,5.0,"provider-order-42",2))
+            for admin in self.shop.ADMIN_IDS:
+                try: await proxy.send_message(chat_id=admin,text="API Product Sold",parse_mode="HTML")
+                except RuntimeError: pass
+        self.shop.notify_admin_api_purchase_success=AsyncMock(side_effect=formatter)
+        timestamp=order["telegram_delivery_confirmed_at"]; tx_snapshot=copy.deepcopy(self.tx)
+        await d.notify_admin_sale(self.shop,self.bot,order)
+        self.assertTrue(order["dante_admin_notice_pending"])
+        self.assertEqual(order["dante_admin_notified"],["500"])
+        # Simulate a restart with the saved order; successful recipient isn't replayed.
+        order=copy.deepcopy(order);self.shop.all_orders=[order]
+        await d.notify_admin_sale(self.shop,self.bot,order)
+        await d.notify_admin_sale(self.shop,self.bot,order)
+        self.assertEqual(sends,[500,501,501])
+        self.assertFalse(order["dante_admin_notice_pending"])
+        self.assertEqual(order["telegram_delivery_confirmed_at"],timestamp)
+        self.assertEqual(self.tx,tx_snapshot)
+
+    async def test_actual_production_formatter_contains_sale_profit_not_credentials(self):
+        # Exercise the real existing notifier, not a replacement format.
+        import html
+        source=pathlib.Path(__file__).with_name("bot.py").read_text()
+        tree=ast.parse(source)
+        node=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="notify_admin_api_purchase_success")
+        scope={"asyncio":asyncio,"fetch_buyer_api_balance":lambda pid:{"balance":7.3,"walletCurrency":"USDT"},
+               "mapping_provider_id":lambda m:m["provider_id"],"get_user_profile":lambda uid:{"username":"fake_user","first_name":"Test"},
+               "_buyer_api_numeric_value":lambda value:float(value) if value is not None else None,
+               "format_money":lambda value:f"${float(value):.2f}","_format_buyer_api_value":str,
+               "escape_html":lambda value:html.escape(str(value)),"seller_api_provider_name":lambda pid:"Dante Hub",
+               "api_mapping_display_name":lambda m:m["name"],"get_seller_api_provider_status":lambda pid:{"low_balance_threshold":5},
+               "ADMIN_IDS":[500]}
+        exec(compile(ast.Module(body=[node],type_ignores=[]),"<production notifier>","exec"),scope)
+        self.shop.notify_admin_api_purchase_success=scope["notify_admin_api_purchase_success"]
+        self.order.update(product="Spotify Premium",unit_price=2.5,total=5.0)
+        with patch.object(d,"_lookup",return_value=oresponse(self.order,"delivered")):
+            await d.advance(self.shop,self.bot,P,self.order)
+        await d.notify_admin_sale(self.shop,self.bot,self.order)
+        text=self.bot.send_message.call_args.kwargs["text"]
+        for expected in ("API Product Sold","Dante Hub","Spotify Premium","Estimated profit: $2.00","7.3 USDT","provider-order-42","Status: Completed"):
+            self.assertIn(expected,text)
+        self.assertNotIn("ONLY CUSTOMER DELIVERY",text)
+        self.assertNotIn(P["api_key"],text)
+        self.assertFalse(self.order["dante_admin_notice_pending"])
+
+    async def test_admin_retry_after_honors_telegram_backoff(self):
+        order=self.order
+        order.update(product="Example",unit_price=2,total=4)
+        with patch.object(d,"_lookup",return_value=oresponse(order,"delivered")):
+            await d.advance(self.shop,self.bot,P,order)
+        class RetryAfter(Exception):
+            retry_after=60
+        self.shop.ADMIN_IDS=[500,501]
+        self.bot.send_message=AsyncMock(side_effect=RetryAfter())
+        async def format_notice(proxy,*args):
+            for admin in self.shop.ADMIN_IDS:
+                try: await proxy.send_message(chat_id=admin,text="API Product Sold")
+                except RetryAfter: pass
+        self.shop.notify_admin_api_purchase_success=format_notice
+        with patch.object(d.time,"time",return_value=1000):
+            await d.notify_admin_sale(self.shop,self.bot,order)
+        self.bot.send_message.assert_awaited_once()
+        self.assertGreaterEqual(order["dante_admin_notice_due"],1061)
+        self.assertTrue(order["dante_admin_notice_pending"])
+
+    async def test_old_completed_orders_and_other_providers_not_notified(self):
+        self.shop.notify_admin_api_purchase_success=AsyncMock()
+        for changes in ({"dante_state":"done","status":"Completed"},
+                        {"dante_state":"done","status":"Completed","dante_admin_notice_pending":True,"provider_id":"seller_3"},
+                        {"dante_state":"done","status":"Completed","dante_admin_notice_pending":True,"refunded_amount":1}):
+            await d.notify_admin_sale(self.shop,self.bot,{**self.order,**changes})
+        self.shop.notify_admin_api_purchase_success.assert_not_awaited()
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_saved_delivery_retries_with_supplier_disabled(self):
+        order=self.order
+        order.update(dante_state="delivery",status="Paid - Awaiting Delivery",delivered_items=["SAVED"],dante_delivered_parts=0,product="Example",unit_price=2,total=4)
+        self.shop.get_seller_api_provider=lambda _: {**P,"enabled":False}
+        self.shop.notify_admin_api_purchase_success=AsyncMock()
+        context=SimpleNamespace(job=SimpleNamespace(data=self.shop),bot=self.bot)
+        with patch.object(d,"_lookup") as lookup,patch.object(d,"_submit") as submit:
+            await d.reconcile_job(context)
+        lookup.assert_not_called();submit.assert_not_called()
+        self.assertEqual(order["status"],"Completed")
+        self.shop.notify_admin_api_purchase_success.assert_awaited_once()
+
+    async def test_job_parallelizes_independent_orders(self):
+        first=self.order
+        second=copy.deepcopy(first);second["id"]=101
+        self.shop.all_orders=[first,second]
+        self.shop.get_seller_api_provider=lambda _: P
+        context=SimpleNamespace(job=SimpleNamespace(data=self.shop),bot=self.bot)
+        both=asyncio.Event();started=[]
+        async def simulate(shop,bot,provider,order):
+            started.append(order["id"])
+            if len(started)==2:both.set()
+            await asyncio.wait_for(both.wait(),1)
+        with patch.object(d,"advance",side_effect=simulate):
+            await d.reconcile_job(context)
+        self.assertEqual(set(started),{100,101})
+
 class Wiring(unittest.TestCase):
     def test_atomic_reference_and_dispatch(self):
         source=pathlib.Path(__file__).with_name("bot.py").read_text()
