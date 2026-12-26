@@ -51,6 +51,7 @@ import wallet_checker as wc
 import jero_api
 import seller_transport
 import business_slot_delivery
+import dantehub_api
 
 # Self-custody on-chain payments (admin-only). Import failures must never take
 # the existing bot down, so the module is optional at runtime.
@@ -2312,25 +2313,31 @@ def buyer_api_endpoint(path: str, provider_id: str = "default") -> str:
 
 
 def seller_api_balance_path(provider_id: str = "default") -> str:
+    if seller_api_provider_type(provider_id) == dantehub_api.PROVIDER_TYPE:
+        return "/balance"
     if seller_api_provider_type(provider_id) == "jero_reseller":
         return "?action=balance"
     return "/api/v1/me" if seller_api_provider_type(provider_id) == "warzone_v1" else "/api/telegram-buyer/balance"
 
 
 def seller_api_products_path(provider_id: str = "default") -> str:
+    if seller_api_provider_type(provider_id) == dantehub_api.PROVIDER_TYPE:
+        return "/products"
     if seller_api_provider_type(provider_id) == "jero_reseller":
         return "?action=products"
     return "/api/v1/products" if seller_api_provider_type(provider_id) == "warzone_v1" else "/api/telegram-buyer/products"
 
 
 def seller_api_purchase_path(provider_id: str = "default") -> str:
+    if seller_api_provider_type(provider_id) == dantehub_api.PROVIDER_TYPE:
+        return "/orders"
     if seller_api_provider_type(provider_id) == "jero_reseller":
         return "?action=order"
     return "/api/v1/order" if seller_api_provider_type(provider_id) == "warzone_v1" else "/api/telegram-buyer/purchase"
 
 
 def buyer_api_endpoint_preview(path: str, params: dict = None, provider_id: str = "default") -> str:
-    if seller_api_provider_type(provider_id) == "jero_reseller":
+    if seller_api_provider_type(provider_id) in {"jero_reseller", dantehub_api.PROVIDER_TYPE}:
         return (
             f"GET {buyer_api_endpoint(path, provider_id)} "
             f"[Authorization: Bearer {mask_buyer_api_key(provider_id)}]"
@@ -2352,7 +2359,7 @@ def _validate_buyer_api_config(provider_id: str = "default") -> dict:
         raise BuyerAPIError(f"{provider.get('name')} is disabled.", "config")
     if not provider.get("base_url") or not provider.get("api_key"):
         raise BuyerAPIError(f"{provider.get('name')} configuration is incomplete.", "config")
-    if provider.get("type") not in {"telegram_buyer", "warzone_v1", "jero_reseller"}:
+    if provider.get("type") not in {"telegram_buyer", "warzone_v1", "jero_reseller", dantehub_api.PROVIDER_TYPE}:
         raise BuyerAPIError(f"{provider.get('name')} has an unsupported provider type.", "config")
     return provider
 
@@ -2364,6 +2371,8 @@ def _buyer_api_get(
     include_status: bool = False,
 ):
     provider = _validate_buyer_api_config(provider_id)
+    if provider.get("type") == dantehub_api.PROVIDER_TYPE:
+        raise BuyerAPIError("Dante Hub requests use the dedicated adapter.", "config")
     if provider.get("type") == "jero_reseller":
         raise BuyerAPIError("Jero requests use the jero_api adapter.", "config")
     request_params = dict(params or {})
@@ -2464,6 +2473,8 @@ def purchase_buyer_api_product(
     """Place one external purchase and return only the fulfillment fields the bot needs."""
     provider = _validate_buyer_api_config(provider_id)
     provider_type = provider.get("type")
+    if provider_type == "dantehub_v1":
+        raise BuyerAPIError("Dante Hub purchases require the durable order flow.", "config")
     if provider_type == "jero_reseller":
         # Jero orders must go through the durable order flow (jero_reserve_order).
         raise BuyerAPIError("Jero purchases use the durable supplier order flow.", "config")
@@ -2883,6 +2894,8 @@ def seller_api_product_item(product_type: str, internal_id: str, product: dict, 
             "requires_customer_email", "requiresCustomerEmail", "is_slot_product", "isSlotProduct",
         ))
     else:
+        if seller_api_provider_type(mapping_provider_id(product)) == dantehub_api.PROVIDER_TYPE:
+            return None
         if is_admin_business_invite(product) or not is_api_shop_mapping_visible(product):
             return None
         price = safe_decimal((product or {}).get("selling_price"))
@@ -3191,6 +3204,8 @@ async def _seller_api_purchase_mapped(
     customer_emails: list,
     webhook_url: str,
 ):
+    if seller_api_provider_type(mapping_provider_id(mapping)) == dantehub_api.PROVIDER_TYPE:
+        return 409, {"success": False, "error": "product_unavailable"}
     if not is_api_shop_mapping_visible(mapping):
         return 409, {"success": False, "error": "product_unavailable"}
     known_stock = api_shop_mapping_stock(mapping)
@@ -3837,6 +3852,11 @@ def _safe_warzone_http_error_diagnostic(
 
 
 def fetch_buyer_api_balance(provider_id: str = "default") -> dict:
+    if seller_api_provider_type(provider_id) == dantehub_api.PROVIDER_TYPE:
+        try:
+            return dantehub_api.balance(_validate_buyer_api_config(provider_id))
+        except dantehub_api.DanteError as error:
+            raise BuyerAPIError(str(error), "supplier_unavailable") from None
     if seller_api_provider_type(provider_id) == "jero_reseller":
         return fetch_jero_balance(provider_id)
     if seller_api_provider_type(provider_id) == "warzone_v1":
@@ -3853,6 +3873,11 @@ def fetch_buyer_api_balance(provider_id: str = "default") -> dict:
 
 
 def fetch_buyer_api_products(provider_id: str = "default"):
+    if seller_api_provider_type(provider_id) == dantehub_api.PROVIDER_TYPE:
+        try:
+            return dantehub_api.products(_validate_buyer_api_config(provider_id))
+        except dantehub_api.DanteError as error:
+            raise BuyerAPIError(str(error), "supplier_unavailable") from None
     if seller_api_provider_type(provider_id) == "jero_reseller":
         return fetch_jero_products(provider_id)
     if seller_api_provider_type(provider_id) == "warzone_v1":
@@ -7477,6 +7502,16 @@ def render_seller_api_provider_panel(provider_id: str = "default") -> str:
 
 def render_seller_api_debug_config(provider_id: str = "default") -> str:
     provider = get_seller_api_provider(provider_id)
+    if provider.get("type") == dantehub_api.PROVIDER_TYPE:
+        return "\n".join([
+            "🔎 <b>DANTE HUB API</b>",
+            f"<b>Provider:</b> {escape_html(provider_id)}",
+            f"<b>Base URL:</b> <code>{escape_html(provider.get('base_url'))}</code>",
+            f"<b>Masked key:</b> <code>{escape_html(provider.get('masked_key'))}</code>",
+            "<b>Auth:</b> Authorization: Bearer",
+            "<b>Endpoints:</b> GET /balance, GET /products, POST /orders, GET /orders/{ref}",
+            "<b>Purchase:</b> durable reference and automatic delivery polling",
+        ])
     if provider.get("type") == "jero_reseller":
         return render_jero_debug_config(provider_id, provider)
     if provider.get("type") == "warzone_v1":
@@ -7643,6 +7678,7 @@ def _api_product_mapping_snapshot(product: dict, provider_id: str = "default") -
         "last_stock": stock,
         "last_seen_at": datetime.now().isoformat(timespec="seconds"),
         **_jero_mapping_snapshot_fields(product),
+        **dantehub_api.mapping_snapshot(product),
     }
 
 
@@ -13023,6 +13059,9 @@ def validate_api_shop_purchase(mapping: dict, quantity: int, user_id: int = None
         return t(user_id, "product_unavailable")
     if not isinstance(quantity, int) or quantity <= 0:
         return t(user_id, "invalid_quantity")
+    if provider.get("type") == dantehub_api.PROVIDER_TYPE:
+        if type(quantity) is not int or not 1 <= quantity <= 20 or api_mapping_requires_customer_email(mapping):
+            return t(user_id, "invalid_quantity")
     if provider.get("type") == "jero_reseller":
         jero_error = jero_mapping_validation_error(mapping, quantity, user_id)
         if jero_error:
@@ -13840,7 +13879,7 @@ async def notify_admin_api_purchase_success(
             print(f"Mapped purchase success alert failed for admin_id={admin_id}: {type(exc).__name__}")
 
 
-def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key, *, invite_email=None, supplier_product_id=None):
+def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key, *, invite_email=None, supplier_product_id=None, dante_quote=None):
     with topup_credit_lock:
         balance = wallet_balance_usd(user_id)
         amount = wallet_usd(total)
@@ -13864,6 +13903,11 @@ def reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total
                 order.update(status="pending_support", delivery_review_required=True,
                              supplier_product_id=supplier_product_id, failure_category="supplier_outcome_unknown")
                 tx["meta"]["fulfillment_status"] = "pending_support"
+        if dante_quote is not None:
+            if mapping_provider_id(mapping) != dantehub_api.PROVIDER_ID:
+                discard_wallet_records(user_id, tx, order)
+                return None
+            dantehub_api.prepare(order, tx, dante_quote)
         user_wallet[user_id] = float(balance - amount)
         saved = False
         try:
@@ -14195,6 +14239,10 @@ async def process_api_shop_purchase(
     api_purchase_in_progress.add(user_id)
     try:
         request_key = f"mapped:{user_id}:{request_key or secrets.token_hex(16)}"
+        if provider.get("type") == dantehub_api.PROVIDER_TYPE:
+            return await dantehub_api.checkout(
+                sys.modules[__name__], context, user_id, mapping, quantity, unit_price, total, request_key, provider,
+            )
         reservation = reserve_mapped_wallet_purchase(user_id, mapping, quantity, unit_price, total, request_key)
         if reservation is None:
             await context.bot.send_message(user_id, "This wallet payment could not be reserved or was already submitted.")
@@ -15745,6 +15793,8 @@ def _any_jero_provider() -> bool:
 
 def _seller_api_key_format_line(provider: dict) -> str:
     api_key = str(provider.get("api_key") or "")
+    if provider.get("type") == dantehub_api.PROVIDER_TYPE:
+        return "<b>Auth:</b> Authorization: Bearer (Dante Hub v1)"
     if provider.get("type") == JERO_PROVIDER_TYPE:
         # Jero keys have their own format; the api_ prefix rule does not apply.
         return "<b>Auth:</b> Authorization: Bearer (no key prefix required)"
@@ -17915,6 +17965,13 @@ async def post_init(application):
     load_nowpayments_pending()
     start_nowpayments_webhook_server()
     initialize_jero_stock_refresh()
+    dante_provider = load_seller_api_providers().get(dantehub_api.PROVIDER_ID, {})
+    if (dante_provider.get("type") == dantehub_api.PROVIDER_TYPE
+            and dante_provider.get("configured") and dante_provider.get("enabled")):
+        dante_status = get_seller_api_provider_status(dantehub_api.PROVIDER_ID)
+        if not dante_status.get("live_stock_sync_initialized"):
+            dante_status.update(enabled=True, interval_minutes=5, live_stock_sync_initialized=True)
+            save_bot_state()
     schedule_seller_api_auto_refresh(application, first_delay=30)
     schedule_sales_report_auto_daily(application, first_delay=5)
     schedule_jero_reconciler(application, first_delay=90)
@@ -21302,7 +21359,42 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as error:
             print(f"Seller API connection test failed: {type(error).__name__}")
             text = "❌ <b>SELLER API CONNECTION FAILED</b>\n\nUnexpected Seller API error."
-        await send_inline_from_callback(query, text, seller_api_provider_keyboard())
+        if seller_api_provider_type(provider_id) == dantehub_api.PROVIDER_TYPE:
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🧪 Synthetic test (0.01 USDT)", callback_data="seller_api_dante_test_confirm")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="seller_api_provider_seller_4")],
+            ])
+        else:
+            keyboard = seller_api_provider_keyboard()
+        await send_inline_from_callback(query, text, keyboard)
+        return
+
+    if data == "seller_api_dante_test_confirm":
+        if not is_admin(user_id) or selected_seller_api_provider_id(user_id) != dantehub_api.PROVIDER_ID:
+            return
+        await send_inline_from_callback(query,
+            "Synthetic developer test only. This uses the seller wallet, at most 0.01 USDT, and a fixed reference.",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("Confirm 0.01 USDT Test", callback_data="seller_api_dante_test_execute")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="seller_api_test")],
+            ]))
+        return
+
+    if data == "seller_api_dante_test_execute":
+        if not is_admin(user_id) or selected_seller_api_provider_id(user_id) != dantehub_api.PROVIDER_ID:
+            return
+        try:
+            status, has_delivery = await asyncio.to_thread(dantehub_api.test_order,
+                _validate_buyer_api_config(dantehub_api.PROVIDER_ID))
+            text = f"Test order: {escape_html(status)}\nDelivery received: {'Yes' if has_delivery else 'Not yet'}\nReference is reused if checked again."
+        except dantehub_api.DanteError as error:
+            text = f"Test not confirmed: {escape_html(str(error))}\nCheck again using the same reference."
+        except Exception:
+            text = "Test not confirmed. Check again using the same reference."
+        await send_inline_from_callback(query, text, InlineKeyboardMarkup([
+            [InlineKeyboardButton("Check existing test", callback_data="seller_api_dante_test_execute")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="seller_api_test")],
+        ]))
         return
 
     if data == "seller_api_balance":
@@ -24380,6 +24472,11 @@ def main():
             business_slot_delivery.notify_job, interval=15, first=15, data=sys.modules[__name__],
             job_kwargs={"max_instances": 1, "coalesce": True},
         )
+        if seller_api_provider_type(dantehub_api.PROVIDER_ID) == dantehub_api.PROVIDER_TYPE:
+            app.job_queue.run_repeating(
+                dantehub_api.reconcile_job, interval=15, first=15, data=sys.modules[__name__],
+                job_kwargs={"max_instances": 1, "coalesce": True},
+            )
     if USE_DATABASE and app.job_queue is not None:
         app.job_queue.run_repeating(
             giveaway.run_queue, interval=5, first=5, data=db,
