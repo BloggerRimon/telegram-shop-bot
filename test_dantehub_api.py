@@ -186,5 +186,5 @@ class Wiring(unittest.TestCase):
         funcs={n.name:ast.get_source_segment(source,n) for n in tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name in {"reserve_mapped_wallet_purchase","process_api_shop_purchase","validate_api_shop_purchase","purchase_buyer_api_product","_seller_api_purchase_mapped"}}
         self.assertLess(funcs["reserve_mapped_wallet_purchase"].index("dantehub_api.prepare("),funcs["reserve_mapped_wallet_purchase"].index("commit_wallet_request("))
         self.assertLess(funcs["process_api_shop_purchase"].index("dantehub_api.checkout("),funcs["process_api_shop_purchase"].index("reserve_mapped_wallet_purchase("))
-        self.assertIn("dantehub_api.PROVIDER_TYPE", funcs["purchase_buyer_api_product"])
+        self.assertIn('provider_type == "dantehub_v1"', funcs["purchase_buyer_api_product"])
         self.assertLess(funcs["_seller_api_purchase_mapped"].index("dantehub_api.PROVIDER_TYPE"),funcs["_seller_api_purchase_mapped"].index("deduct_seller_api_client_balance("))
