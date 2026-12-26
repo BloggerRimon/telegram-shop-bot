@@ -24474,8 +24474,8 @@ def main():
         )
         if seller_api_provider_type(dantehub_api.PROVIDER_ID) == dantehub_api.PROVIDER_TYPE:
             app.job_queue.run_repeating(
-                dantehub_api.reconcile_job, interval=15, first=15, data=sys.modules[__name__],
-                job_kwargs={"max_instances": 1, "coalesce": True},
+                dantehub_api.reconcile_job, interval=5, first=5, data=sys.modules[__name__],
+                job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 20},
             )
     if USE_DATABASE and app.job_queue is not None:
         app.job_queue.run_repeating(
