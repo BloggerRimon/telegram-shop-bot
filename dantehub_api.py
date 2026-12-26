@@ -26,6 +26,10 @@ _CACHE_LOCK = threading.Lock()
 _RATE_LOCK = threading.Lock()
 _CALLS = defaultdict(deque)
 _ACTIVE = set()
+_NOTICE_ACTIVE = set()
+# Preserve the seller's aggregate cap; use short initial polls with bounded backoff.
+_POLL_DELAYS = (5, 5, 5, 10, 10, 20, 30)
+_RETRY_DELAYS = (5, 10, 20, 30, 60, 120)
 _TEST_LOCK = threading.Lock()
 
 
@@ -154,7 +158,8 @@ def balance(provider):
     currency = data.get("currency")
     if currency not in CURRENCIES:
         raise DanteError("unsupported_currency")
-    return {"balance": float(money(data.get("balance"))), "currency": currency}
+    return {"balance": float(money(data.get("balance"))), "currency": currency,
+            "walletCurrency": currency}
 
 
 def mapping_snapshot(product):
@@ -194,12 +199,12 @@ def prepare(order, tx, preflight_quote):
     """Called inside the existing atomic wallet reservation, before commit."""
     order.update(dante_ref="shop-" + secrets.token_hex(24), dante_state="prepared",
                  dante_currency=preflight_quote["currency"], dante_unit_cost=preflight_quote["unit_cost"],
-                 dante_attempts=0, dante_next_poll=0, status="Processing")
+                 dante_attempts=0, dante_next_poll=0, dante_poll_count=0, status="Processing")
     order.pop("failure_category", None)
     tx["meta"]["fulfillment_status"] = "processing"
 
 
-def _valid_order(order, provider_order):
+def _valid_order(order, provider_order, *, permit_empty_delivery=False):
     o = provider_order
     if (not isinstance(o, dict) or not isinstance(o.get("order_id"), str)
             or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", o["order_id"])
@@ -211,9 +216,13 @@ def _valid_order(order, provider_order):
             or money(o.get("total")) != money(order["dante_unit_cost"]) * order["qty"]
             or o.get("status") not in {"pending_payment", "processing", "delivered", "cancelled"}):
         raise DanteError("order_mismatch")
-    if o["status"] == "delivered" and (not isinstance(o.get("delivery"), str) or not o["delivery"].strip()):
+    if o["status"] == "delivered" and not _has_delivery(o) and not permit_empty_delivery:
         raise DanteError("delivery_missing", uncertain=True)
     return o
+
+
+def _has_delivery(response):
+    return isinstance(response.get("delivery"), str) and bool(response["delivery"].strip())
 
 
 def _lookup(provider, ref):
@@ -277,6 +286,106 @@ async def _review(shop, bot, order, tx, code):
         pass
 
 
+def _backoff(delays, attempts):
+    return delays[min(max(0, int(attempts)), len(delays)-1)]
+
+
+def _retry_after(error, default):
+    # Telegram RetryAfter is seconds (or timedelta); never retry before it.
+    try:
+        value = getattr(error, "retry_after", 0)
+        seconds = value.total_seconds() if hasattr(value, "total_seconds") else float(value)
+        if seconds > 0:
+            return max(default, seconds + 1)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return default
+
+
+def _defer_supplier(shop, order, tx, *, rate_limited=False):
+    failures = int(order.get("dante_supplier_failures", 0))
+    delay = _backoff(_RETRY_DELAYS, failures)
+    if rate_limited:
+        delay = max(30, delay)
+    _save(shop, order, tx, dante_supplier_failures=failures+1,
+          dante_next_poll=time.time()+delay)
+
+
+def _notice_active(order):
+    return (order.get("provider_id") == PROVIDER_ID and bool(order.get("dante_ref"))
+            and order.get("dante_state") == "done" and order.get("status") == "Completed"
+            and order.get("dante_admin_notice_pending") is True
+            and not any(order.get(k) for k in ("admin_resolution", "refunded_at", "refunded_amount")))
+
+
+def _save_notice(shop, order, **changes):
+    # Notice bookkeeping does not alter the transaction or completion timestamp.
+    old = copy.deepcopy(order)
+    order.update(changes)
+    try:
+        shop._sync_manual_order_to_user(order)
+        shop.save_bot_state_strict()
+    except Exception:
+        order.clear()
+        order.update(old)
+        shop._sync_manual_order_to_user(order)
+        raise
+
+
+class _NoticeBot:
+    """Use the existing exact admin sale formatter, with durable per-admin ACKs."""
+    def __init__(self, shop, bot, order, pending):
+        self.shop, self.bot, self.order, self.pending = shop, bot, order, pending
+        self.retry_at = 0
+
+    async def send_message(self, *, chat_id, **kwargs):
+        recipient = str(chat_id)
+        if recipient not in self.pending or not _notice_active(self.order) or self.retry_at > time.time():
+            return
+        try:
+            await self.bot.send_message(chat_id=chat_id, **kwargs)
+        except Exception as error:
+            self.retry_at = max(self.retry_at, time.time()+_retry_after(error, 0))
+            raise
+        sent = set(self.order.get("dante_admin_notified", []))
+        sent.add(recipient)
+        _save_notice(self.shop, self.order, dante_admin_notified=sorted(sent))
+        self.pending.discard(recipient)
+
+
+async def notify_admin_sale(shop, bot, order):
+    """Retry only unacknowledged recipients; never replay historical completed sales."""
+    oid = str(order.get("id"))
+    if oid in _NOTICE_ACTIVE or not _notice_active(order):
+        return
+    _NOTICE_ACTIVE.add(oid)
+    try:
+        pending = {str(admin) for admin in shop.ADMIN_IDS} - set(order.get("dante_admin_notified", []))
+        if not pending:
+            _save_notice(shop, order, dante_admin_notice_pending=False)
+            return
+        attempts = int(order.get("dante_admin_notice_attempts", 0))
+        _save_notice(shop, order, dante_admin_notice_attempts=attempts+1,
+                     dante_admin_notice_due=time.time()+_backoff(_RETRY_DELAYS, attempts))
+        # Use order-time selling price and actual confirmed supplier cost, not a
+        # mapping which the admin may have renamed/repriced/deleted since checkout.
+        mapping = {"provider_id": PROVIDER_ID, "api_product_id": order["api_product_id"],
+                   "name": order.get("product") or "Product", "api_cost": order["dante_unit_cost"]}
+        notice_bot = _NoticeBot(shop, bot, order, pending)
+        await shop.notify_admin_api_purchase_success(
+            notice_bot, int(order["user_id"]), order, mapping,
+            int(order["qty"]), order["unit_price"], order["total"],
+            order.get("seller_order_code", ""), int(order["qty"]))
+        if not pending:
+            _save_notice(shop, order, dante_admin_notice_pending=False)
+        elif notice_bot.retry_at > order.get("dante_admin_notice_due", 0):
+            _save_notice(shop, order, dante_admin_notice_due=notice_bot.retry_at)
+    except Exception as error:
+        print("Dante Hub admin notice deferred:", type(error).__name__)
+    finally:
+        _NOTICE_ACTIVE.discard(oid)
+
+
 async def _deliver(shop, bot, order, tx):
     # Save the exact delivery before any Telegram send. Resume chunk cursor after restart.
     text = order["delivered_items"][0]
@@ -285,7 +394,9 @@ async def _deliver(shop, bot, order, tx):
         if not _active(order):
             return
         await bot.send_message(order["user_id"], parts[i], parse_mode=None)
-        _save(shop, order, tx, dante_delivered_parts=i+1)
+        # ACK and cursor are persisted before the next chunk. A timeout before
+        # Telegram ACK is ambiguous, so a retry may repeat a message but never a purchase.
+        _save(shop, order, tx, dante_delivered_parts=i+1, dante_delivery_failures=0)
     if not _active(order):
         return
     if not order.get("dante_receipt_sent"):
@@ -293,7 +404,9 @@ async def _deliver(shop, bot, order, tx):
         _save(shop, order, tx, dante_receipt_sent=True)
     stamp = shop.order_support.utc_now().isoformat()
     _save(shop, order, tx, dante_state="done", status="Completed",
-          support_delivered_at=stamp, telegram_delivery_confirmed_at=stamp)
+          support_delivered_at=stamp, telegram_delivery_confirmed_at=stamp,
+          dante_admin_notice_pending=True, dante_admin_notice_due=0,
+          dante_admin_notified=[], dante_admin_notice_attempts=0)
     shop.update_user_profile(int(order["user_id"]))
 
 
@@ -307,52 +420,90 @@ async def advance(shop, bot, provider, order):
     _ACTIVE.add(oid)
     try:
         if order["dante_state"] == "delivery":
+            # Saved delivery is independent of the supplier's API availability.
             await _deliver(shop, bot, order, tx)
             return
-        # Durable due-time and attempt count are written before any external POST.
-        _save(shop, order, tx, dante_next_poll=time.time()+30)
+        # Before an uncertain create, persist the deadline. When the supplier
+        # already acknowledged this order, a GET is read-only: only the
+        # resulting state needs saving, avoiding an extra full DB snapshot.
+        polls = int(order.get("dante_poll_count", 0))
+        if not order.get("seller_order_code"):
+            _save(shop, order, tx, dante_next_poll=time.time()+5)
         try:
             response = await asyncio.to_thread(_lookup, provider, order["dante_ref"])
         except DanteError as error:
-            if error.code != "not_found":
-                if error.uncertain:
+            if error.code == "not_found" and order.get("seller_order_code"):
+                # A verified existing order must never be purchased again.
+                # The provider supports GET by order ID as well as by reference.
+                try:
+                    response = await asyncio.to_thread(_lookup, provider, order["seller_order_code"])
+                except DanteError as fallback_error:
+                    if not _active(order):
+                        return
+                    if fallback_error.code == "not_found" or fallback_error.uncertain:
+                        _defer_supplier(shop, order, tx, rate_limited=fallback_error.code == "rate_limited")
+                        return
+                    await _review(shop, bot, order, tx, fallback_error.code)
                     return
-                await _review(shop, bot, order, tx, error.code)
-                return
-            if order.get("seller_order_code") or order.get("dante_attempts", 0) >= 3:
-                await _review(shop, bot, order, tx, "order_not_found")
-                return
-            if not _active(order):
-                return
-            _save(shop, order, tx, dante_attempts=order.get("dante_attempts", 0)+1, dante_state="waiting")
-            try:
-                response = await asyncio.to_thread(_submit, provider, order)
-            except DanteError as error:
+            elif error.code == "not_found":
+                if order.get("dante_attempts", 0) >= 3:
+                    await _review(shop, bot, order, tx, "order_not_found")
+                    return
+                if not _active(order):
+                    return
+                _save(shop, order, tx, dante_attempts=order.get("dante_attempts", 0)+1, dante_state="waiting")
+                try:
+                    response = await asyncio.to_thread(_submit, provider, order)
+                except DanteError as submit_error:
+                    if not _active(order):
+                        return
+                    if submit_error.uncertain:
+                        _defer_supplier(shop, order, tx, rate_limited=submit_error.code == "rate_limited")
+                        return
+                    await _review(shop, bot, order, tx, submit_error.code)
+                    return
+            else:
+                if not _active(order):
+                    return
                 if error.uncertain:
+                    _defer_supplier(shop, order, tx, rate_limited=error.code == "rate_limited")
                     return
                 await _review(shop, bot, order, tx, error.code)
                 return
         if not _active(order):
             return
         try:
-            result = _valid_order(order, response)
+            result = _valid_order(order, response, permit_empty_delivery=True)
         except DanteError as error:
-            if not error.uncertain:
+            if error.uncertain:
+                _defer_supplier(shop, order, tx)
+            else:
                 await _review(shop, bot, order, tx, error.code)
             return
-        state = result["status"]
-        reference = result["order_id"]
+        state, reference = result["status"], result["order_id"]
         _save(shop, order, tx, seller_order_code=reference, payment_reference=reference,
-              dante_state="waiting", seller_status=state)
+              dante_state="waiting", seller_status=state, dante_supplier_failures=0,
+              dante_poll_count=polls+1, dante_next_poll=time.time()+_backoff(_POLL_DELAYS, polls))
         if state == "cancelled":
             await _review(shop, bot, order, tx, "cancelled")
-        elif state == "delivered":
+        elif state == "delivered" and _has_delivery(result):
             _save(shop, order, tx, dante_state="delivery", status="Paid - Awaiting Delivery",
-                  delivered_items=[result["delivery"]], dante_delivered_parts=0)
+                  delivered_items=[result["delivery"]], dante_delivered_parts=0,
+                  dante_delivery_failures=0, dante_next_poll=0)
             await _deliver(shop, bot, order, tx)
+        # Delivered without usable payload is still a verified known order:
+        # retain its ID and keep polling rather than sending empty details.
     except Exception as error:
-        # Avoid raw exception content: it could include the supplied delivery.
+        # Never log raw response or delivered credentials.
         print("Dante Hub reconciliation deferred:", type(error).__name__)
+        if _active(order) and order.get("dante_state") == "delivery":
+            failures = int(order.get("dante_delivery_failures", 0))
+            try:
+                retry = _retry_after(error, _backoff(_RETRY_DELAYS, failures))
+                _save(shop, order, tx, dante_delivery_failures=failures+1,
+                      dante_next_poll=time.time()+retry)
+            except Exception as save_error:
+                print("Dante Hub retry-state save deferred:", type(save_error).__name__)
     finally:
         _ACTIVE.discard(oid)
 
@@ -380,15 +531,30 @@ async def checkout(shop, context, user_id, mapping, quantity, unit_price, total,
 
 async def reconcile_job(context):
     shop = context.job.data
+    provider = None
     try:
         provider = shop.get_seller_api_provider(PROVIDER_ID)
         _fingerprint(provider)
     except Exception:
-        return
-    due = sorted((o for o in shop.all_orders if _active(o) and o.get("dante_next_poll", 0) <= time.time()),
-                 key=lambda o: o.get("dante_next_poll", 0))
-    for order in due[:4]:
-        await advance(shop, context.bot, provider, order)
+        provider = None
+    now = time.time()
+    # Delivery from already-saved credentials and admin notifications must
+    # continue even if the supplier API is disabled/inaccessible.
+    due = sorted((o for o in shop.all_orders if _active(o)
+                  and o.get("dante_next_poll", 0) <= now
+                  and (provider is not None or o.get("dante_state") == "delivery")
+                  and str(o.get("id")) not in _ACTIVE),
+                 key=lambda o: (o.get("dante_state") != "delivery", o.get("dante_next_poll", 0)))
+    slots = max(0, 4-len(_ACTIVE))
+    if slots and due:
+        # Independent orders run concurrently; slow vendor I/O doesn't serialise deliveries.
+        await asyncio.gather(*(advance(shop, context.bot, provider, order) for order in due[:slots]))
+    notices = sorted((o for o in shop.all_orders if _notice_active(o)
+                      and o.get("dante_admin_notice_due", 0) <= time.time()
+                      and str(o.get("id")) not in _NOTICE_ACTIVE),
+                     key=lambda o: o.get("dante_admin_notice_due", 0))
+    if notices:
+        await asyncio.gather(*(notify_admin_sale(shop, context.bot, o) for o in notices[:2]))
 
 
 def test_order(provider):
