@@ -519,6 +519,9 @@ def test_business_api_checkout_is_durable_and_never_repeats(wallet, monkeypatch,
         assert len(saved["all_transactions"]) == 1
         assert saved["all_orders"][0]["status"] == "pending_support"
         assert saved["all_orders"][0]["supplier_product_id"] == bot.SELLER_ONE_BUSINESS_API_ID
+        assert json["webhook_url"].startswith(bot.PUBLIC_SITE_URL + bot.business_slot_delivery.PATH_PREFIX)
+        assert len(saved["all_orders"][0]["business_slot_attempts"]) == 1
+        assert json["webhook_url"].rsplit("/", 1)[1] not in repr(saved["all_orders"][0])
         if outcome == "timeout":
             raise requests.ReadTimeout()
         data = ({"success": True, "orderCode": "API_ORDER_TEST", "status": "pending_approval"}
@@ -546,6 +549,21 @@ def test_business_api_checkout_is_durable_and_never_repeats(wallet, monkeypatch,
         assert order["status"] == "pending_support" and order["delivery_review_required"]
         assert not order.get("seller_order_code")
         bot.notify_admin_api_purchase_failure.assert_awaited_once()
+        assert any("do not reorder" in c.args[1] for c in wallet.bot.send_message.await_args_list if c.args[0] == uid)
+
+    # Simulate the documented supplier completion after customer checkout and reload.
+    token = post.call_args.kwargs["json"]["webhook_url"].rsplit("/", 1)[1]
+    completion = {"success": True, "event": "order_completed", "orderCode": "API_ORDER_TEST",
+                  "email": email, "status": "completed"}
+    assert bot.business_slot_delivery.apply_webhook(bot, token, completion)[0] == 200
+    assert bot.business_slot_delivery.apply_webhook(bot, token, completion)[0] == 200
+    persisted = database.load_state()
+    assert persisted["all_orders"][0]["status"] == "Invite Sent"
+    assert persisted["all_transactions"][0]["meta"]["fulfillment_status"] == "completed"
+    assert persisted["user_wallet"][str(uid)] == 6.0
+    asyncio.run(bot.business_slot_delivery.send_completion(bot, wallet.bot, bot.all_orders[0]))
+    asyncio.run(bot.business_slot_delivery.send_completion(bot, wallet.bot, bot.all_orders[0]))
+    assert sum("Order Completed!" in c.args[1] for c in wallet.bot.send_message.await_args_list if c.args[0] == uid) == 1
 
 
 @pytest.mark.parametrize(("sku_prefix", "supplier_status", "expected_status"), [
@@ -563,7 +581,7 @@ def test_reimported_business_listing_records_email_invites_without_accounts(
                "selling_price": 5.5, "enabled": True, "last_stock": 3, "category_id": bot.DEFAULT_CATEGORY_ID}
     monkeypatch.setattr(bot, "find_api_shop_mapping", lambda _: mapping)
     monkeypatch.setattr(bot, "user_wallet", {uid: 11.0})
-    monkeypatch.setattr(bot, "get_seller_api_provider", lambda _: {"enabled": True, "configured": True})
+    monkeypatch.setattr(bot, "get_seller_api_provider", lambda _: {"enabled": True, "configured": True, "type": "telegram_buyer"})
     monkeypatch.setattr(bot, "validate_api_shop_purchase", lambda *args: None)
     monkeypatch.setattr(bot, "_validate_buyer_api_config", lambda _: {"type": "telegram_buyer", "api_key": "test"})
     monkeypatch.setattr(bot, "buyer_api_endpoint", lambda *args: "https://supplier.invalid/purchase")
@@ -574,6 +592,7 @@ def test_reimported_business_listing_records_email_invites_without_accounts(
     def upstream(url, *, json, **options):
         assert json["product_id"] == bot.SELLER_ONE_BUSINESS_API_ID and json["customer_email"] == email
         assert options["allow_redirects"] is False
+        assert json["webhook_url"].startswith(bot.PUBLIC_SITE_URL + bot.business_slot_delivery.PATH_PREFIX)
         return Mock(status_code=200, ok=True, json=lambda: {
             "success": True, "data": {"orderCode": "API_ORDER_TEST", "status": supplier_status},
         })

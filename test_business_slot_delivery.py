@@ -1,0 +1,339 @@
+"""Offline contract tests, using only fake customer data and fake supplier calls."""
+import ast
+import asyncio
+import copy
+from datetime import datetime, timezone
+import io
+from pathlib import Path
+import re
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+import business_slot_delivery as b
+
+
+class BuyerAPIError(Exception):
+    def __init__(self, message, category="unknown", order_code="", safe_diagnostic=""):
+        super().__init__(message)
+        self.category, self.order_code = category, order_code
+
+
+def new_shop(emails=("client@example.com",)):
+    order = {"id": 42, "user_id": 99, "provider_id": "default", "qty": len(emails),
+             "status": "pending_support", "api_product_id": "business", "total": 6 * len(emails)}
+    tx = {"id": 13, "user_id": 99, "status": "Reserved", "type": "Wallet Purchase",
+          "meta": {"order_id": 42}, "amount": order["total"]}
+    shop = SimpleNamespace(
+        PUBLIC_SITE_URL="https://test.example", SELLER_ONE_BUSINESS_API_ID="business",
+        all_orders=[order], all_transactions=[tx], user_orders={99:[copy.deepcopy(order)]},
+        user_transactions={99:[copy.deepcopy(tx)]}, user_wallet={99: 10.0},
+        topup_credit_lock=threading.RLock(), now_dt=lambda:datetime.now(timezone.utc),
+        order_support=SimpleNamespace(utc_now=lambda:datetime.now(timezone.utc)),
+        is_valid_customer_email=lambda email:"@" in email, save_bot_state_strict=Mock(),
+        BuyerAPIError=BuyerAPIError, ADMIN_IDS=[101], user_state={},
+        update_user_profile=Mock(), order_review_keyboard=lambda order:None,
+        notify_admin_api_purchase_failure=AsyncMock(),
+        is_admin_business_invite=lambda mapping:False)
+    def sync_order(o):
+        shop.user_orders[99][0] = copy.deepcopy(o)
+    def sync_tx(t):
+        shop.user_transactions[99][0] = copy.deepcopy(t)
+    shop._sync_manual_order_to_user = sync_order
+    shop._sync_transaction_to_user = sync_tx
+    return shop, order, tx
+
+
+def payload(ref="API_ORDER_42", email="client@example.com", **overrides):
+    return dict(success=True, event="order_completed", status="completed", orderCode=ref,
+                email=email, **overrides)
+
+
+class ContractTests(unittest.TestCase):
+    def test_documented_receipt_is_processing(self):
+        self.assertEqual(b.parse_purchase({"success":True, "orderCode":"API_ORDER_42"}),
+                         {"order_code":"API_ORDER_42", "activation_status":"pending_approval"})
+    def test_nested_verified_receipt(self):
+        self.assertEqual(b.parse_purchase({"success":True,"data":{"order":{"orderCode":"A","status":"completed"}}}),
+                         {"order_code":"A","activation_status":"invite_sent"})
+    def test_unverified_receipt_never_completed(self):
+        for p in ({}, {"success":False,"orderCode":"A","status":"completed"},
+                  {"success":True,"status":"completed"}, {"success":True,"id":"A"},
+                  {"success":True,"orderCode":"A","status":"refunded"},
+                  {"success":True,"orderCode":"A","data":{"orderCode":"B"}},
+                  {"success":1,"orderCode":"A"},
+                  {"success":True,"orderCode":"A","data":{"success":False}}):
+            with self.subTest(p=p):
+                self.assertIsNone(b.parse_purchase(p))
+    def test_no_reference_from_generic_id(self):
+        self.assertEqual(b.order_reference({"id":"A"}), "")
+    def test_explicit_ref_alias(self):
+        self.assertEqual(b.order_reference({"data":{"order_id":"A"}}), "A")
+    def test_invalid_reference(self):
+        self.assertEqual(b.order_reference({"orderCode":"<html>"}), "")
+
+
+class StateTests(unittest.TestCase):
+    def setUp(self):
+        self.shop,self.order,self.tx=new_shop()
+        self.url=b.prepare(self.shop,self.order,self.tx,["client@example.com"])[0]
+        self.token=self.url.rsplit("/",1)[1]
+    def complete(self, **kw):
+        return b.apply_webhook(self.shop,self.token,payload(**kw))
+    def test_prepared_durably_before_post(self):
+        self.shop.save_bot_state_strict.assert_called_once()
+        self.assertNotIn(self.token,repr(self.order))
+        self.assertEqual(self.order["status"],"pending_support")
+        self.assertEqual(self.tx["meta"]["fulfillment_status"],"pending_support")
+        self.assertEqual(self.shop.user_orders[99][0],self.order)
+        self.assertEqual(self.shop.user_wallet,{99:10.0})
+    def test_valid_callback(self):
+        b.record_purchase(self.shop,self.order,0,{"order_code":"API_ORDER_42","activation_status":"pending_approval"})
+        self.assertEqual(self.complete()[0],200)
+        self.assertEqual(self.order["status"],"Invite Sent")
+        self.assertEqual(self.tx["meta"]["fulfillment_status"],"completed")
+        self.assertEqual(self.shop.user_orders[99][0],self.order)
+        self.assertEqual(self.shop.user_transactions[99][0],self.tx)
+        self.assertTrue(self.order["support_delivered_at"])
+        self.assertTrue(self.order["business_slot_notice_pending"])
+        self.assertEqual(self.shop.user_wallet,{99:10.0})
+    def test_callback_before_response_never_regresses(self):
+        self.complete()
+        b.record_purchase(self.shop,self.order,0,error=BuyerAPIError("timeout"))
+        self.assertEqual(self.order["status"],"Invite Sent")
+    def test_uncertain_response_then_completion(self):
+        b.record_purchase(self.shop,self.order,0,error=BuyerAPIError("response not accepted","unknown","API_ORDER_42"))
+        self.assertEqual(self.order["status"],"pending_support")
+        self.assertEqual(self.complete()[0],200)
+        self.assertNotIn("delivery_review_required",self.order)
+        self.assertNotIn("failure_category",self.order)
+    def test_unknown_reference_then_authenticated_completion(self):
+        b.record_purchase(self.shop,self.order,0,error=BuyerAPIError("timeout","timeout"))
+        self.assertEqual(self.complete()[0],200)
+    def test_exact_order_code_required(self):
+        b.record_purchase(self.shop,self.order,0,{"order_code":"DIFFERENT","activation_status":"pending_approval"})
+        self.assertEqual(self.complete()[0],409)
+        self.assertEqual(self.order["status"],"Processing")
+    def test_wrong_email_no_changes(self):
+        old=copy.deepcopy(self.order)
+        self.assertEqual(self.complete(email="someone@example.com")[0],409)
+        self.assertEqual(self.order,old)
+    def test_token_reject(self):
+        self.assertEqual(b.apply_webhook(self.shop,"A"*43,payload())[0],404)
+        self.assertEqual(self.order["status"],"pending_support")
+    def test_event_reject(self):
+        p=payload();p["status"]="pending"
+        self.assertEqual(b.apply_webhook(self.shop,self.token,p)[0],400)
+    def test_duplicate_callback_no_duplicate_state_save(self):
+        self.complete()
+        count=self.shop.save_bot_state_strict.call_count
+        self.assertEqual(self.complete()[0],200)
+        self.assertEqual(self.shop.save_bot_state_strict.call_count,count)
+    def test_refunded_order_never_reopened(self):
+        self.order["status"]="Cancelled & Refunded"
+        self.assertEqual(self.complete()[0],409)
+    def test_admin_resolution_never_overwritten(self):
+        self.order["admin_resolution"]={"kind":"refund"}
+        self.assertEqual(self.complete()[0],409)
+    def test_refund_flag_never_ignored(self):
+        self.order["refunded_amount"]=6
+        self.assertEqual(self.complete()[0],409)
+    def test_database_failure_rolls_back(self):
+        old=copy.deepcopy(self.order);tx=copy.deepcopy(self.tx)
+        self.shop.save_bot_state_strict.side_effect=RuntimeError()
+        self.assertEqual(self.complete()[0],503)
+        self.assertEqual(self.order,old)
+        self.assertEqual(self.tx,tx)
+        self.assertEqual(self.shop.user_orders[99][0],old)
+        self.shop.save_bot_state_strict.side_effect=None
+        self.assertEqual(self.complete()[0],200)
+    def test_restart_with_deserialized_order_and_tx(self):
+        self.shop.all_orders=copy.deepcopy(self.shop.all_orders)
+        self.shop.all_transactions=copy.deepcopy(self.shop.all_transactions)
+        self.assertEqual(self.complete()[0],200)
+        self.assertEqual(self.shop.all_orders[0]["status"],"Invite Sent")
+        self.assertEqual(self.shop.user_orders[99][0]["status"],"Invite Sent")
+    def test_missing_transaction_no_completion(self):
+        self.shop.all_transactions=[]
+        self.assertEqual(self.complete()[0],409)
+    def test_old_order_no_token_cannot_be_completed(self):
+        self.shop.all_orders[0].pop("business_slot_attempts")
+        self.assertEqual(self.complete()[0],404)
+    def test_multi_email_all_must_complete(self):
+        emails=["a@example.com","b@example.com"]
+        shop,order,tx=new_shop(emails)
+        urls=b.prepare(shop,order,tx,emails)
+        tokens=[url.rsplit("/",1)[1] for url in urls]
+        self.assertEqual(b.apply_webhook(shop,tokens[0],payload("A",emails[0]))[0],200)
+        self.assertEqual(order["status"],"pending_support")
+        self.assertEqual(b.apply_webhook(shop,tokens[1],payload("A",emails[1]))[0],409)
+        self.assertEqual(b.apply_webhook(shop,tokens[1],payload("B",emails[1]))[0],200)
+        self.assertEqual(order["status"],"Invite Sent")
+        self.assertEqual(order["seller_order_codes"],["A","B"])
+    def test_prepare_failure_never_persists_token(self):
+        shop,order,tx=new_shop()
+        shop.save_bot_state_strict.side_effect=RuntimeError()
+        with self.assertRaises(RuntimeError):
+            b.prepare(shop,order,tx,["client@example.com"])
+        self.assertNotIn("business_slot_attempts",order)
+        self.assertEqual(tx["status"],"Reserved")
+    def test_duplicate_prepare_rejected(self):
+        with self.assertRaises(ValueError):
+            b.prepare(self.shop,self.order,self.tx,["client@example.com"])
+
+
+class FlowTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        b._NOTICE_IN_FLIGHT.clear()
+        b._NOTICE_RETRY_AT.clear()
+        self.shop,self.order,self.tx=new_shop()
+        self.bot=SimpleNamespace(send_message=AsyncMock())
+        self.context=SimpleNamespace(bot=self.bot)
+    async def checkout(self, supplier):
+        self.shop.purchase_buyer_api_product=Mock(side_effect=supplier)
+        return await b.checkout(self.shop,self.context,{},self.order,self.tx,["client@example.com"])
+    async def test_pending_then_webhook_and_notification(self):
+        def supplier(product, qty, email, provider, webhook_url):
+            self.assertEqual((product,qty,email,provider),("business",1,"client@example.com","default"))
+            self.assertIn("token_hash",self.order["business_slot_attempts"][0])
+            self.token=webhook_url.rsplit("/",1)[1]
+            return {"order_code":"API_ORDER_42","activation_status":"pending_approval"}
+        self.assertTrue(await self.checkout(supplier))
+        self.assertIn("confirmed",self.bot.send_message.call_args_list[0].args[1])
+        self.assertEqual(self.shop.purchase_buyer_api_product.call_count,1)
+        self.assertEqual(b.apply_webhook(self.shop,self.token,payload())[0],200)
+        jobctx=SimpleNamespace(job=SimpleNamespace(data=self.shop),bot=self.bot)
+        await b.notify_job(jobctx)
+        await b.notify_job(jobctx)
+        self.assertEqual(b.apply_webhook(self.shop,self.token,payload())[0],200)
+        await b.notify_job(jobctx)
+        notices=[c for c in self.bot.send_message.call_args_list if "Order Completed!" in c.args[1]]
+        self.assertEqual(len(notices),1)
+        self.assertEqual(notices[0].args[0],99)
+        self.assertFalse(self.order["business_slot_notice_pending"])
+        self.assertEqual(self.shop.user_wallet,{99:10.0})
+    async def test_error_customer_not_told_failed(self):
+        def supplier(*args,**kwargs):
+            self.token=kwargs["webhook_url"].rsplit("/",1)[1]
+            raise BuyerAPIError("supplier response error","unknown","API_ORDER_42")
+        self.assertFalse(await self.checkout(supplier))
+        self.assertIn("do not reorder",self.bot.send_message.call_args_list[0].args[1])
+        self.assertEqual(b.apply_webhook(self.shop,self.token,payload())[0],200)
+        await b.send_completion(self.shop,self.bot,self.order)
+        self.assertEqual(self.order["status"],"Invite Sent")
+        self.assertEqual(self.shop.purchase_buyer_api_product.call_count,1)
+    async def test_prepare_persistence_failure_sends_no_purchase(self):
+        self.shop.save_bot_state_strict.side_effect=RuntimeError()
+        self.assertFalse(await self.checkout(lambda *a,**kw:None))
+        self.shop.purchase_buyer_api_product.assert_not_called()
+    async def test_immediate_success_notice_once(self):
+        self.assertTrue(await self.checkout(lambda *a,**kw:{"order_code":"API_ORDER_42","activation_status":"invite_sent"}))
+        await b.send_completion(self.shop,self.bot,self.order)
+        self.assertEqual(sum("Order Completed!" in c.args[1] for c in self.bot.send_message.call_args_list),1)
+    async def test_notification_failure_retried(self):
+        url=b.prepare(self.shop,self.order,self.tx,["client@example.com"])[0]
+        b.apply_webhook(self.shop,url.rsplit("/",1)[1],payload())
+        self.bot.send_message.side_effect=[RuntimeError(),None]
+        await b.send_completion(self.shop,self.bot,self.order)
+        self.assertTrue(self.order["business_slot_notice_pending"])
+        b._NOTICE_RETRY_AT.clear()
+        await b.send_completion(self.shop,self.bot,self.order)
+        self.assertFalse(self.order["business_slot_notice_pending"])
+        self.assertEqual(self.bot.send_message.call_count,2)
+    async def test_concurrent_notice_no_duplicate(self):
+        url=b.prepare(self.shop,self.order,self.tx,["client@example.com"])[0]
+        b.apply_webhook(self.shop,url.rsplit("/",1)[1],payload())
+        async def send(*args,**kw):
+            await asyncio.sleep(0.01)
+        self.bot.send_message.side_effect=send
+        await asyncio.gather(b.send_completion(self.shop,self.bot,self.order),
+                             b.send_completion(self.shop,self.bot,self.order))
+        self.assertEqual(self.bot.send_message.call_count,1)
+
+
+class HTTPTests(unittest.TestCase):
+    def make_handler(self, raw, size=None):
+        return SimpleNamespace(headers={"Content-Length":str(size if size is not None else len(raw))},
+                               rfile=io.BytesIO(raw),connection=Mock(),_send_json=Mock(),
+                               _run_bot_coroutine=lambda coroutine,**kw: asyncio.run(coroutine))
+    def test_real_http_adapter(self):
+        import json
+        shop,order,tx=new_shop()
+        url=b.prepare(shop,order,tx,["client@example.com"])[0]
+        h=self.make_handler(json.dumps(payload()).encode())
+        b.receive_http(h,shop,b.PATH_PREFIX+url.rsplit("/",1)[1])
+        h._send_json.assert_called_once_with(200,{"success":True})
+    def test_body_limit(self):
+        h=self.make_handler(b"{}",b.MAX_BODY+1)
+        b.receive_http(h,None,b.PATH_PREFIX+"A"*43)
+        h._send_json.assert_called_once_with(413,{"success":False})
+        self.assertEqual(h.rfile.tell(),0)
+    def test_invalid_json(self):
+        h=self.make_handler(b"bad json")
+        b.receive_http(h,None,b.PATH_PREFIX+"A"*43)
+        h._send_json.assert_called_once_with(400,{"success":False})
+    def test_invalid_path(self):
+        h=self.make_handler(b"{}")
+        b.receive_http(h,None,b.PATH_PREFIX+"bad-token")
+        h._send_json.assert_called_once_with(404,{"success":False})
+
+
+class ProductionHookTests(unittest.TestCase):
+    """Execute the exact edited production purchase function, with network stubbed."""
+    def setUp(self):
+        source=Path(__file__).with_name("bot.py").read_text()
+        self.ast=ast.parse(source)
+        node=next(n for n in self.ast.body if isinstance(n,ast.FunctionDef) and n.name=="purchase_buyer_api_product")
+        class RequestException(Exception):pass
+        self.requests=SimpleNamespace(post=Mock(),RequestException=RequestException,
+            ConnectTimeout=type("ConnectTimeout",(RequestException,),{}),Timeout=type("Timeout",(RequestException,),{}),
+            ConnectionError=type("ConnectionError",(RequestException,),{}))
+        def nested(p,*paths):
+            for path in paths:
+                value=p
+                for k in path.split("."):
+                    value=value.get(k) if isinstance(value,dict) else None
+                if value is not None:return value
+        namespace=dict(requests=self.requests,re=re,BuyerAPIError=BuyerAPIError,business_slot_delivery=b,
+            _validate_buyer_api_config=lambda p:{"type":"telegram_buyer","api_key":"FAKE"},
+            is_seller_one_business_purchase_id=lambda p:p=="business",
+            SELLER_ONE_BUSINESS_API_ID="business",
+            buyer_api_endpoint=lambda p,provider:"https://supplier.example"+p,
+            seller_api_purchase_path=lambda p:"/purchase",
+            _buyer_api_purchase_failure_metadata=lambda p,category="unknown":(category,b.order_reference(p)),
+            _buyer_api_data=lambda p:p.get("data",p),_seller_api_nested_value=nested,
+            _buyer_api_numeric_value=lambda v:v)
+        exec(compile(ast.Module(body=[node],type_ignores=[]),"bot.py","exec"),namespace)
+        self.purchase=namespace["purchase_buyer_api_product"]
+    def response(self,p,code=200):
+        self.requests.post.return_value=SimpleNamespace(ok=code<400,status_code=code,json=lambda:p)
+    def test_actual_request_has_documented_callback(self):
+        self.response({"success":True,"orderCode":"API_ORDER_42"})
+        result=self.purchase("business",1,"client@example.com","default",webhook_url="https://shop.example/webhook")
+        self.assertEqual(result["activation_status"],"pending_approval")
+        self.assertEqual(self.requests.post.call_args.kwargs["json"]["webhook_url"],"https://shop.example/webhook")
+        self.assertFalse(self.requests.post.call_args.kwargs["allow_redirects"])
+    def test_actual_error_reference_saved(self):
+        self.response({"success":False,"orderCode":"API_ORDER_42"},500)
+        with self.assertRaises(BuyerAPIError) as exc:
+            self.purchase("business",1,"client@example.com","default",webhook_url="https://shop.example/webhook")
+        self.assertEqual(exc.exception.order_code,"API_ORDER_42")
+    def test_regular_product_unchanged(self):
+        self.response({"success":True,"orderCode":"A","accounts":["fake|fake"]})
+        result=self.purchase("regular",1)
+        self.assertEqual(result["accounts"],["fake|fake"])
+        self.assertNotIn("webhook_url",self.requests.post.call_args.kwargs["json"])
+    def test_webhook_cannot_be_used_for_unrelated_product(self):
+        with self.assertRaises(BuyerAPIError):
+            self.purchase("regular",1,webhook_url="https://shop.example/webhook")
+        self.requests.post.assert_not_called()
+    def test_both_customer_paths_call_checkout(self):
+        nodes={n.name:ast.unparse(n) for n in self.ast.body if isinstance(n,ast.AsyncFunctionDef)}
+        self.assertIn("business_slot_delivery.checkout",nodes["confirm_admin_business_invite"])
+        self.assertIn("business_slot_delivery.checkout",nodes["process_api_shop_purchase"])
+        self.assertIn('provider_id == \'default\'',nodes["process_api_shop_purchase"])
+
+
+if __name__ == "__main__":
+    unittest.main()
