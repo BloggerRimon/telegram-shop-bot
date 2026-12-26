@@ -2473,7 +2473,7 @@ def purchase_buyer_api_product(
     """Place one external purchase and return only the fulfillment fields the bot needs."""
     provider = _validate_buyer_api_config(provider_id)
     provider_type = provider.get("type")
-    if provider_type == dantehub_api.PROVIDER_TYPE:
+    if provider_type == "dantehub_v1":
         raise BuyerAPIError("Dante Hub purchases require the durable order flow.", "config")
     if provider_type == "jero_reseller":
         # Jero orders must go through the durable order flow (jero_reserve_order).
