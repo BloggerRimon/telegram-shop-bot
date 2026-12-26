@@ -50,6 +50,7 @@ import crypto_verify as cv
 import wallet_checker as wc
 import jero_api
 import seller_transport
+import business_slot_delivery
 
 # Self-custody on-chain payments (admin-only). Import failures must never take
 # the existing bot down, so the module is optional at runtime.
@@ -2457,6 +2458,8 @@ def purchase_buyer_api_product(
     quantity: int,
     customer_email: str = None,
     provider_id: str = "default",
+    *,
+    webhook_url: str = None,
 ) -> dict:
     """Place one external purchase and return only the fulfillment fields the bot needs."""
     provider = _validate_buyer_api_config(provider_id)
@@ -2469,6 +2472,8 @@ def purchase_buyer_api_product(
         and provider_id == "default"
         and is_seller_one_business_purchase_id(api_product_id)
     )
+    if webhook_url and not business_activation:
+        raise BuyerAPIError("Business Slot webhook is not supported for this product.", "not_sent")
     if business_activation:
         customer_email = str(customer_email or "").strip()
         if not customer_email:
@@ -2501,6 +2506,8 @@ def purchase_buyer_api_product(
         }
         if customer_email:
             payload["customer_email"] = str(customer_email).strip()
+        if business_activation and webhook_url:
+            payload["webhook_url"] = webhook_url
     try:
         response = requests.post(
             buyer_api_endpoint(seller_api_purchase_path(provider_id), provider_id),
@@ -2526,6 +2533,8 @@ def purchase_buyer_api_product(
         except (ValueError, TypeError):
             error_payload = None
         category, order_code = _buyer_api_purchase_failure_metadata(error_payload, "http_error")
+        if business_activation and webhook_url:
+            order_code = business_slot_delivery.order_reference(error_payload)
         safe_diagnostic = ""
         if provider_type == "warzone_v1":
             safe_diagnostic = _safe_warzone_http_error_diagnostic(
@@ -2546,6 +2555,14 @@ def purchase_buyer_api_product(
         raise BuyerAPIError("Purchase service returned invalid JSON.", "invalid_response") from exc
     if not isinstance(response_payload, dict):
         raise BuyerAPIError("Purchase service returned an unexpected response format.", "invalid_response")
+
+    if business_activation and webhook_url:
+        parsed_business = business_slot_delivery.parse_purchase(response_payload)
+        if parsed_business is not None and 200 <= response.status_code < 300:
+            return parsed_business
+        category, _ = _buyer_api_purchase_failure_metadata(response_payload)
+        raise BuyerAPIError("Business purchase acceptance could not be verified.", category,
+                            business_slot_delivery.order_reference(response_payload))
 
     result = _buyer_api_data(response_payload)
     result = result if isinstance(result, dict) else response_payload
@@ -13881,32 +13898,8 @@ async def confirm_admin_business_invite(context, user_id, mapping, state):
         return
     order, tx = reservation
     if supplier_id:
-        try:
-            fulfilled = await asyncio.to_thread(purchase_buyer_api_product, supplier_id, 1, emails[0], "default")
-        except BuyerAPIError as exc:
-            await handle_api_purchase_failure(
-                context, user_id, mapping, 1, float(price), float(price), exc, reservation, emails,
-            )
-            return
-        except Exception:
-            await handle_api_purchase_failure(
-                context, user_id, mapping, 1, float(price), float(price),
-                BuyerAPIError("Business purchase outcome unknown.", "unknown"), reservation, emails,
-            )
-            return
-        order_ref = fulfilled["order_code"]
-        activation_status = fulfilled["activation_status"]
-        invite_sent = activation_status == "invite_sent"
-        order.update(status="Invite Sent" if invite_sent else "Processing",
-                     seller_order_code=order_ref, payment_reference=order_ref,
-                     seller_activation_status=activation_status, seller_status=activation_status, updated_at=now_dt())
-        if invite_sent:
-            order["support_delivered_at"] = order_support.utc_now().isoformat()
-        order.pop("failure_category", None)
-        order.pop("delivery_review_required", None)
-        tx["meta"]["fulfillment_status"] = "completed" if invite_sent else "processing"
-        _sync_manual_order_to_user(order)
-        save_bot_state_strict()
+        await business_slot_delivery.checkout(sys.modules[__name__], context, mapping, order, tx, emails)
+        return
 
     notice = (f"ChatGPT Business invite · Order #{order['id']}\n"
               f"Buyer: {format_user_link(user_id)} (<code>{user_id}</code>)\n"
@@ -13916,19 +13909,9 @@ async def confirm_admin_business_invite(context, user_id, mapping, state):
             await context.bot.send_message(admin_id, notice, parse_mode="HTML", reply_markup=order_review_keyboard(order))
         except TelegramError as exc:
             print(f"Business invite admin alert failed: {type(exc).__name__}")
-    if order["status"] == "Invite Sent":
-        await context.bot.send_message(
-            user_id, f"✅ Your workspace invite for order #{order['id']} was sent. Please check your inbox and spam folder."
-        )
-    elif supplier_id:
-        await context.bot.send_message(
-            user_id, f"✅ Order confirmed!\nWe aim to send your ChatGPT Business workspace invite to {emails[0]} "
-                     "within 1–3 hours. Please check your inbox and spam folder."
-        )
-    else:
-        await context.bot.send_message(
-            user_id, "Your order is processing. We’ll notify you when your invite is sent."
-        )
+    await context.bot.send_message(
+        user_id, "Your order is processing. We’ll notify you when your invite is sent."
+    )
 
 
 def mark_business_invite_sent(order_id):
@@ -14217,6 +14200,11 @@ async def process_api_shop_purchase(
             await context.bot.send_message(user_id, "This wallet payment could not be reserved or was already submitted.")
             return False
         order, tx = reservation
+        if (requires_email and provider_id == "default" and provider.get("type") == "telegram_buyer"
+                and is_seller_one_business_purchase_id(mapping.get("api_product_id"))):
+            return await business_slot_delivery.checkout(
+                sys.modules[__name__], context, mapping, order, tx, customer_emails,
+            )
         activation_results = []
         order_codes = []
         delivered_items = []
@@ -17748,6 +17736,9 @@ class NowPaymentsWebhookHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         clean_path = self.path.split("?")[0]
+        if clean_path.startswith(business_slot_delivery.PATH_PREFIX):
+            business_slot_delivery.receive_http(self, sys.modules[__name__], clean_path)
+            return
         content_length = int(self.headers.get("Content-Length", "0") or "0")
         if ONCHAIN_AVAILABLE and clean_path.startswith(oc_webhook.PATH_PREFIX):
             if content_length > oc_webhook.MAX_BODY_BYTES or content_length < 0:
@@ -24384,6 +24375,11 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.ANIMATION, handle_dashboard_emoji_media_persistent))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_persistent))
 
+    if app.job_queue is not None:
+        app.job_queue.run_repeating(
+            business_slot_delivery.notify_job, interval=15, first=15, data=sys.modules[__name__],
+            job_kwargs={"max_instances": 1, "coalesce": True},
+        )
     if USE_DATABASE and app.job_queue is not None:
         app.job_queue.run_repeating(
             giveaway.run_queue, interval=5, first=5, data=db,
