@@ -7929,78 +7929,17 @@ def _seller_api_balance_values(balance_data: dict):
 
 
 async def maybe_notify_low_seller_api_balance(bot, balance, provider_id: str = "default") -> bool:
-    status = get_seller_api_provider_status(provider_id)
-    threshold = _buyer_api_numeric_value(status.get("low_balance_threshold")) or 5
-    if balance is None:
-        return False
-    if balance >= threshold:
-        status["low_balance_alert_active"] = False
-        return False
-
-    now = datetime.now()
-    active = _buyer_api_bool_value(status.get("low_balance_alert_active"))
-    last_alert = status.get("last_low_balance_alert_at")
-    try:
-        last_alert_dt = datetime.fromisoformat(str(last_alert)) if last_alert else None
-    except (TypeError, ValueError):
-        last_alert_dt = None
-    if active and last_alert_dt and (now - last_alert_dt).total_seconds() < 6 * 60 * 60:
-        return False
-
-    text = (
-        "⚠️ <b>Low Seller API Balance</b>\n\n"
-        f"<b>Provider:</b> {escape_html(seller_api_provider_name(provider_id))}\n"
-        f"<b>Current Balance:</b> {float(balance):.2f} USDT\n"
-        "Please recharge your seller API account soon."
-    )
-    sent = False
-    for admin_id in ADMIN_IDS:
-        try:
-            await bot.send_message(admin_id, text, parse_mode="HTML")
-            sent = True
-        except Exception as exc:
-            print(f"Seller API low-balance alert failed for admin_id={admin_id}: {type(exc).__name__}")
-    if sent:
-        status["last_low_balance_alert_at"] = now.isoformat(timespec="seconds")
-        status["low_balance_alert_active"] = True
-    return sent
+    """Standalone low-balance Telegram alerts are disabled at the owner's request."""
+    # Balance checks and the admin status display still run in the refresh flow.
+    return False
 
 
 async def maybe_notify_seller_api_refresh_error(
     bot, error_text: str, provider_id: str = "default"
 ) -> bool:
-    safe_error = _seller_api_refresh_error_text(error_text)
-    status = get_seller_api_provider_status(provider_id)
-    signature = hashlib.sha256(safe_error.lower().encode("utf-8")).hexdigest()
-    now = datetime.now()
-    last_alert = status.get("last_error_alert_at")
-    try:
-        last_alert_dt = datetime.fromisoformat(str(last_alert)) if last_alert else None
-    except (TypeError, ValueError):
-        last_alert_dt = None
-    if (
-        status.get("last_error_alert_signature") == signature
-        and last_alert_dt
-        and (now - last_alert_dt).total_seconds() < 6 * 60 * 60
-    ):
-        return False
-
-    text = (
-        "⚠️ <b>Seller API Auto Refresh Needs Attention</b>\n\n"
-        f"<b>Provider:</b> {escape_html(seller_api_provider_name(provider_id))}\n"
-        f"<b>Error:</b> {escape_html(safe_error)}"
-    )
-    sent = False
-    for admin_id in ADMIN_IDS:
-        try:
-            await bot.send_message(admin_id, text, parse_mode="HTML")
-            sent = True
-        except Exception as exc:
-            print(f"Seller API refresh error alert failed for admin_id={admin_id}: {type(exc).__name__}")
-    if sent:
-        status["last_error_alert_at"] = now.isoformat(timespec="seconds")
-        status["last_error_alert_signature"] = signature
-    return sent
+    """Standalone refresh-error Telegram alerts are disabled at the owner's request."""
+    # Keep refresh errors in the provider status; do not send a Telegram alert.
+    return False
 
 
 async def notify_admin_seller_api_refresh_changes(
