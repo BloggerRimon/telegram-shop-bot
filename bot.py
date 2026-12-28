@@ -4,6 +4,7 @@ import order_support
 import referral_program
 import giveaway
 import folder_management
+import seller1_bulk_import
 import sys
 import asyncio
 import hashlib
@@ -7392,8 +7393,10 @@ def seller_api_keyboard() -> InlineKeyboardMarkup:
     return styled_admin_keyboard(rows)
 
 
-def seller_api_provider_keyboard() -> InlineKeyboardMarkup:
+def seller_api_provider_keyboard(provider_id: str = None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
+        *([[InlineKeyboardButton("⚡ Seller 1 Bulk Import", callback_data=seller1_bulk_import.PREFIX + "preview")]]
+          if provider_id == "default" else []),
         [InlineKeyboardButton("🔄 Auto Refresh Settings", callback_data="seller_api_auto_settings")],
         [InlineKeyboardButton("🛒 My API Shop Products", callback_data="seller_api_shop_products")],
         [InlineKeyboardButton("📦 Browse API Products", callback_data="seller_api_browse")],
@@ -19971,6 +19974,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
     data = query.data
+    if isinstance(data, str) and data.startswith(seller1_bulk_import.PREFIX):
+        await seller1_bulk_import.callback(sys.modules[__name__], update, context)
+        return
     if isinstance(data, str) and data.startswith(folder_management.PREFIX):
         await folder_management.callback(sys.modules[__name__], update, context)
         return
@@ -20407,7 +20413,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_inline_from_callback(
             query,
             render_seller_api_provider_panel(provider_id),
-            seller_api_provider_keyboard(),
+            seller_api_provider_keyboard(provider_id),
         )
         return
 
@@ -20440,7 +20446,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "seller_api_auto_back":
         provider_id = selected_seller_api_provider_id(user_id)
         await send_inline_from_callback(
-            query, render_seller_api_provider_panel(provider_id), seller_api_provider_keyboard()
+            query, render_seller_api_provider_panel(provider_id), seller_api_provider_keyboard(provider_id)
         )
         return
 
@@ -20529,7 +20535,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             query,
             user_id,
             render_seller_api_provider_panel(provider_id),
-            seller_api_provider_keyboard(),
+            seller_api_provider_keyboard(provider_id),
         )
         return
 
@@ -20988,7 +20994,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             query,
             user_id,
             render_seller_api_provider_panel(provider_id),
-            seller_api_provider_keyboard(),
+            seller_api_provider_keyboard(provider_id),
         )
         return
 
@@ -24363,8 +24369,8 @@ async def handle_callback_persistent(update: Update, context: ContextTypes.DEFAU
             ))
             or callback_data in {"noop", "back_shop_cards", "user_dashboard_shop"}
         )
-        if callback_data.startswith(folder_management.PREFIX):
-            pass  # Folder draft mutations save synchronously; navigation does not write.
+        if callback_data.startswith((folder_management.PREFIX, seller1_bulk_import.PREFIX)):
+            pass  # Folder or bulk-import mutations save synchronously; previews do not write.
         elif not pure_store_navigation or not user_was_known:
             save_bot_state()
 
