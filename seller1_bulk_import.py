@@ -1,7 +1,7 @@
 """Append-only Seller API 1 bulk importer. No purchases, supplier writes or background jobs.
 
-Only explicit, reviewable third-party credit-redemption products are auto-eligible.
-Unknown, credential-based, account-transfer/trial and high-cost listings remain in the audit.
+Only explicit, verified-format third-party credit and direct service-code packages are auto-eligible.
+Unknown, credential-based, account-transfer/trial, restricted and high-cost listings remain in the audit.
 The preview is read-only; confirming re-fetches and checks the plan and current layout.
 """
 from __future__ import annotations
@@ -31,8 +31,22 @@ TITLE = re.compile(
     r"(?:\s+(VIBI\.PRO|GENVOICE\.PRO))?$", re.I)
 BLOCK = re.compile(
     r"\b(?:aged|stolen|hacked|cracked|bypass|carding|cookies|password|credentials|otp|"
-    r"trial|shared account|account transfer|email\s*\|\s*pass|2fa)\b", re.I)
+    r"trial|shared account|account transfer|pre[- ]?made account|ready[- ]?made account|email\s*\|\s*pass|2fa|"
+    r"fake\s*ip|spoof|warmed(?: up)?|sms\s*rental|mật khẩu|tài khoản\s*\|\s*mk)\b", re.I)
 PLATFORMS = {"VIBI.PRO": "Vibi", "GENVOICE.PRO": "GenVoice"}
+# New package types are constrained by both the exact supplier title and the
+# corresponding delivery/usage evidence from the actual supplier description.
+MUSE_VIBI = re.compile(r"^API MuseAI (100|300|500) Video 1 Month - VIBI\.PRO \(Full Warranty\)$", re.I)
+MUSE_KVAPI = re.compile(r"^API MuseAI (250|1333) Video 10s 1 Month - KVAPI \(15-Day Warranty\)$", re.I)
+MUSE_VIDEO2API = re.compile(r"^API Muse [–-] Generate 500 Video 10s \(500 Image 2K\) 7 Days \(Full Warranty\)$", re.I)
+HMA_KEY = re.compile(r"^\[?Key\]? HMA(?: VPN)? (Android(?:/| )PC(?:/IOS)?|Random) (?:up to )?(\d{1,2}(?:-\d{1,2})?) Days(?: \(Full Warranty\))?$", re.I)
+RESTRICTED = re.compile(
+    r"\b(?:promo(?:tion)?\s*code|student|edu|education-only|family admin|otp|"
+    r"aged|warmed(?: up)?|trial|sms rental|region bypass|geo[- ]?bypass|fake\s*ip)\b", re.I)
+DIRECT_KEY = re.compile(r"\b(?:activation key|activation code|license key|licence key|redeem code|redeem key)\b", re.I)
+KEY_RISK = re.compile(r"\b(?:account\s*\|\s*mk|key can die|key can become invalid at any time|"
+                      r"proxy.{0,50}activat|activat.{0,50}proxy)\b", re.I)
+
 
 
 class ImportError(ValueError):
@@ -86,6 +100,103 @@ def _details(group, amount, platform, desc):
     return "\n".join(lines)
 
 
+def _checked_offer(name, desc):
+    """Return a typed, accurately labelled offer, or a specific hold reason.
+
+    No guessed durations, warranties, features or account credentials. This is
+    deliberately a positive allow-list of verified delivery formats, not an
+    assumption that every listing from an upstream marketplace is legitimate.
+    """
+    if not desc:
+        return None, "Missing supplier description"
+    low = re.sub(r"\s+", " ", desc.casefold())
+    if BLOCK.search(name + "\n" + desc) or KEY_RISK.search(name + "\n" + desc):
+        return None, "Account/credential/trial listing — review required"
+    if RESTRICTED.search(name + "\n" + desc):
+        return None, "Restricted promotion, education or account listing — held"
+    match = TITLE.fullmatch(name)
+    if match:
+        group = "ElevenLabs" if match.group(1).lower() == "elevenlabs" else "MiniMax"
+        amount = match.group(2).upper()
+        platform_key = (match.group(3) or "").upper()
+        mentioned = [key for key in PLATFORMS if key.lower() in low]
+        if not platform_key and len(mentioned) == 1:
+            platform_key = mentioned[0]
+        if platform_key not in PLATFORMS or platform_key not in mentioned:
+            return None, "Redeem platform not confirmed in supplier details"
+        platform = PLATFORMS[platform_key]
+        return {"group": group, "name": f"{group} {amount} Credits • {platform}",
+                "variant": (group, amount, platform),
+                "similar": [f"{group} Redeem {amount} Credits", f"{group} {amount} Credits"],
+                "details": _details(group, amount, platform, desc)}, ""
+    match = MUSE_VIBI.fullmatch(name)
+    if match:
+        # Actual Vibi supplier description alternates between WIBI.PRO and VIBI.PRO.
+        if not (re.search(r"\b[wv]ibi\.pro\b", low) and "code cannot be activated" in low
+                and re.search(r"\b4\s*s(?:ec(?:ond)?s?)?\s+clip\b", low)
+                and "1 credit" in low and "30 days" in low):
+            return None, "Muse Vibi code terms not confirmed in supplier details"
+        amount = match.group(1)
+        title = f"Muse AI • {amount} Video Credits (Vibi)"
+        details = "\n".join([title, "", f"🎬 Up to {amount} standard 4-second video clips using Vibi credits.",
+            "📦 Delivery: One Vibi activation code.", "📅 Package: 1 month.",
+            "📌 Longer video clips use additional credits. Other models may use different rates.",
+            "🛡️ Supplier warranty: 30 days for activation, incorrect credit amount or platform errors.",
+            "⚡ Automatic delivery after successful purchase.", "",
+            "Redeem on Vibi and contact Supreme Leader Shop support with your order ID for activation problems."])
+        return {"group":"Muse AI","name":title,"variant":("Muse AI","Vibi",amount),"similar":[],
+                "details":details}, ""
+    match = MUSE_KVAPI.fullmatch(name)
+    if match:
+        if not ("each key" in low and "720p" in low and ("30 day" in low or "30-day" in low)
+                and ("15 days" in low or "15-day" in low) and "10 seconds" in low and "api" in low):
+            return None, "Muse KVAPI key terms not confirmed in supplier details"
+        amount = match.group(1)
+        title = f"Muse AI • {amount} Video Credits (KVAPI)"
+        details = "\n".join([title, "", f"🎬 Package: up to {amount} standard 10-second Muse 1 videos.",
+            "📦 Delivery: One KVAPI service key.", "📅 Package period: 30 days.",
+            "📺 Output: 720p. Supports text/image prompts and use via website or API.",
+            "📌 Other durations or models may consume credits differently.",
+            "🛡️ Supplier warranty: 15 days.", "⚡ Automatic delivery after successful purchase.", "",
+            "Contact Supreme Leader Shop support with your order ID for key or activation issues."])
+        return {"group":"Muse AI","name":title,"variant":("Muse AI","KVAPI",amount),"similar":[],
+                "details":details}, ""
+    if MUSE_VIDEO2API.fullmatch(name):
+        if not ("video2api.com" in low and "500 videos" in low and "500 2k photos" in low
+                and "10 seconds" in low and "7 days" in low and "key" in low and "720p" in low):
+            return None, "Muse Video2API key terms not confirmed in supplier details"
+        title = "Muse AI • 500 Videos + 500 Images (7 Days)"
+        details = "\n".join([title, "", "🎬 Up to 500 standard 10-second videos at 720p.",
+            "🖼️ Up to 500 2K images, subject to package credits.",
+            "📦 Delivery: One Video2API service key.", "📅 Package period: 7 days.",
+            "🌐 Use at video2api.com or through its API.",
+            "📌 Check package usage and processing limits before generation.",
+            "⚡ Automatic delivery after successful purchase.", "",
+            "For a key or redemption issue, contact Supreme Leader Shop support with your order ID."])
+        return {"group":"Muse AI","name":title,"variant":("Muse AI","Video2API","500+500"),"similar":[],
+                "details":details}, ""
+    match = HMA_KEY.fullmatch(name)
+    if match:
+        # Accept only an explicit activation key for a customer's own device;
+        # a title containing 'key' alone is not sufficient.
+        if not DIRECT_KEY.search(desc) or not re.search(r"\b(?:own device|your device|official app|hma app)\b", low):
+            return None, "HMA direct activation-key terms not confirmed"
+        devices, days = match.groups()
+        if devices.casefold() == "random":
+            return None, "HMA device compatibility requires individual review"
+        devices = devices.upper().replace("IOS", "iOS").replace("ANDROID", "Android")
+        title = f"HMA VPN • {days} Days ({devices})"
+        details = "\n".join([title, "", f"🔑 One HMA VPN activation key for {devices}.",
+            f"📅 Listed validity: {days} days.", "📌 Activate on your own supported device using the official app.",
+            "⚡ Automatic delivery after successful purchase.", "",
+            "For activation or validity issues, contact Supreme Leader Shop support with your order ID."])
+        return {"group":"HMA VPN","name":title,"variant":("HMA VPN",days,devices),"similar":[],
+                "details":details}, ""
+    if DIRECT_KEY.search(desc):
+        return None, "Direct-code candidate — brand/terms need individual review"
+    return None, "Resale authorization and product details need review"
+
+
 def _layout_fields(layout):
     return {k: layout[k] for k in ("folders", "folder_order", "lists")}
 
@@ -114,8 +225,13 @@ def _existing_names(shop):
 
 
 def _matching_folder(draft, group):
+    def normalize(value):
+        return re.sub(r"[^a-z0-9]+", "", str(value).casefold())
+    aliases = {"museai": {"museai", "muse"}, "hmavpn": {"hmavpn", "hma"}}
+    wanted = normalize(group)
+    names = aliases.get(wanted, {wanted})
     matches = [cid for cid in draft["folder_order"]
-               if draft["folders"][cid]["name"].strip().casefold() == group.casefold()]
+               if normalize(draft["folders"][cid]["name"]) in names]
     if len(matches) > 1 or (matches and not draft["folders"][matches[0]].get("visible", True)):
         raise ImportError(f"{group}: existing folder is hidden or ambiguous. Review manually.")
     return matches[0] if matches else None
@@ -170,37 +286,23 @@ def make_plan(shop, products, reported_total):
             if cost is None or cost <= 0 or stock is None or stock < 0 or int(stock) != stock:
                 row["reason"] = "Missing or invalid cost/stock"
                 continue
+            offer, reason = _checked_offer(name, desc)
             if shop._buyer_api_bool_value(fields.get("requires_email")) or shop._buyer_api_bool_value(fields.get("slot_product")):
                 row["reason"] = "Requires individual/slot review"
                 continue
-            if BLOCK.search(name + "\n" + desc):
-                row["reason"] = "Account/credential/trial listing — review required"
+            if offer is None:
+                row["reason"] = reason
                 continue
-            match = TITLE.fullmatch(name)
-            if not match or not desc:
-                row["reason"] = "Resale authorization and product details need review"
-                continue
-            group = "ElevenLabs" if match.group(1).lower() == "elevenlabs" else "MiniMax"
-            amount = match.group(2).upper()
-            platform_key = (match.group(3) or "").upper()
-            mentioned = [key for key in PLATFORMS if key.lower() in desc.lower()]
-            if not platform_key and len(mentioned) == 1:
-                platform_key = mentioned[0]
-            if platform_key not in PLATFORMS or platform_key not in mentioned:
-                row["reason"] = "Redeem platform not confirmed in supplier details"
-                continue
+            row["group"] = offer["group"]
             if cost > MAX_AUTO_COST:
                 row["reason"] = "Market-price review required above $10"
                 continue
-            platform = PLATFORMS[platform_key]
-            custom_name = f"{group} {amount} Credits • {platform}"
-            variant = (group, amount, platform)
+            group, custom_name, variant = offer["group"], offer["name"], offer["variant"]
             norm = lambda value: re.sub(r"[^a-z0-9]+", "", value.lower())
             if variant in seen_variants or norm(custom_name) in existing_names or norm(name) in existing_names:
                 row["reason"] = "Duplicate product/variant — review required"
                 continue
-            # Existing standard names can omit platform; avoid adding hidden duplicates.
-            if norm(f"{group} Redeem {amount} Credits") in existing_names or norm(f"{group} {amount} Credits") in existing_names:
+            if any(norm(value) in existing_names for value in offer["similar"]):
                 row["reason"] = "Existing similar variant — review required"
                 continue
             try:
@@ -212,7 +314,7 @@ def make_plan(shop, products, reported_total):
             price = cost + margin
             entry = {"id": pid, "source_name": name, "group": group, "name": custom_name,
                      "cost": str(cost), "margin": str(margin), "price": str(price),
-                     "details": _details(group, amount, platform, desc), "folder": cid}
+                     "details": offer["details"], "folder": cid}
             seen_variants.add(variant)
             row.update({"reason": "Eligible", "price": str(price), "group": group})
             candidates.append((entry, copy.deepcopy(raw)))
@@ -344,8 +446,22 @@ def _panel(plan, nonce):
              f"Catalogue: {plan['total']} • Eligible new: {len(entries)}",
              f"Existing skipped: {counts['Existing mapping — untouched']}",
              f"Other held for review: {plan['total'] - len(entries) - counts['Existing mapping — untouched']}",
-             "", "Only reviewed-type credit codes are eligible automatically. No purchases or supplier changes.",
-             "", "New products:"]
+             "", "Only checked direct credit/service keys are eligible automatically. No purchases or supplier changes.",
+             "", "Review summary:"]
+    for reason, count in counts.most_common():
+        if reason not in ("Eligible", "Existing mapping — untouched"):
+            lines.append(f"• {count} — {reason}")
+    reviewable = [row for row in plan["rows"] if row["reason"] in
+                  ("Direct-code candidate — brand/terms need individual review",
+                   "Market-price review required above $10")]
+    if reviewable:
+        lines.extend(["", "Direct-code or higher-cost listings for manual review:"])
+        for row in reviewable[:8]:
+            title = " ".join(str(row["name"]).split())[:105]
+            lines.append(f"• {title} — cost ${row['cost']}")
+        if len(reviewable) > 8:
+            lines.append(f"… plus {len(reviewable)-8}; see the private catalogue audit.")
+    lines.extend(["", "New products:"])
     for e in entries[:20]:
         lines.append(f"{e['name']} — ${e['price']} (profit ${e['margin']})")
     if len(entries) > 20:
