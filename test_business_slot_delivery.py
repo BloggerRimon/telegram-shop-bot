@@ -35,7 +35,8 @@ def new_shop(emails=("client@example.com",)):
         BuyerAPIError=BuyerAPIError, ADMIN_IDS=[101], user_state={},
         update_user_profile=Mock(), order_review_keyboard=lambda order:None,
         notify_admin_api_purchase_failure=AsyncMock(),
-        is_admin_business_invite=lambda mapping:False)
+        is_admin_business_invite=lambda mapping:False,
+        seller_one_business_checkout_id=lambda mapping: mapping.get("api_product_id", "business"))
     def sync_order(o):
         shop.user_orders[99][0] = copy.deepcopy(o)
     def sync_tx(t):
@@ -68,6 +69,26 @@ class ContractTests(unittest.TestCase):
                 self.assertIsNone(b.parse_purchase(p))
     def test_no_reference_from_generic_id(self):
         self.assertEqual(b.order_reference({"id":"A"}), "")
+    def test_numeric_supplier_reference(self):
+        self.assertEqual(b.parse_purchase({"success": True, "orderCode": 19801, "accounts": []}),
+                         {"order_code":"19801","activation_status":"pending_approval"})
+        self.assertEqual(b.valid_reference(True), "")
+        self.assertEqual(b.valid_reference(-1), "")
+
+    def test_supplier_slot_classification(self):
+        for name in ("SLOT CHAT GPT BUSINESS (BH24H)", "ChatGPT Business Slot", "ChatGPT Business 1 Month"):
+            with self.subTest(name=name):
+                self.assertTrue(b.is_supplier_business_slot({"name":name,"is_slot_product":True,
+                                                           "requires_customer_email":True}))
+        for mapping in (
+            {"name":"ChatGPT Plus Slot", "is_slot_product":True},
+            {"name":"Spotify Slot", "is_slot_product":True},
+            {"name":"ChatGPT Business", "is_slot_product":False, "requires_customer_email":False},
+            {"name":"Spotify", "custom_name":"Slot ChatGPT Business", "is_slot_product":True},
+            {"name":"Slot ChatGPT Business", "is_slot_product":"false","requires_customer_email":"false"},
+        ):
+            self.assertFalse(b.is_supplier_business_slot(mapping), mapping)
+
     def test_explicit_ref_alias(self):
         self.assertEqual(b.order_reference({"data":{"order_id":"A"}}), "A")
     def test_invalid_reference(self):
@@ -213,6 +234,41 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(notices[0].args[0],99)
         self.assertFalse(self.order["business_slot_notice_pending"])
         self.assertEqual(self.shop.user_wallet,{99:10.0})
+    async def test_new_slot_exact_id_and_ordered_customer_notices(self):
+        def supplier(product, qty, email, provider, webhook_url):
+            self.assertEqual(product,"new-slot-19801")
+            self.assertEqual(self.order["supplier_product_id"], "new-slot-19801")
+            self.assertEqual(b.apply_webhook(self.shop, webhook_url.rsplit("/",1)[1],payload(ref=19801))[0],200)
+            return {"order_code":"19801","activation_status":"pending_approval"}
+        self.shop.purchase_buyer_api_product=Mock(side_effect=supplier)
+        self.assertTrue(await b.checkout(self.shop,self.context,{"api_product_id":"new-slot-19801"},
+                                         self.order,self.tx,["client@example.com"]))
+        customer = [c.args[1] for c in self.bot.send_message.call_args_list if c.args[0]==99]
+        self.assertEqual(len(customer),2)
+        self.assertIn("confirmed!",customer[0])
+        self.assertIn("Order Completed!",customer[1])
+        self.assertEqual(self.order["status"],"Invite Sent")
+        self.assertEqual(self.shop.purchase_buyer_api_product.call_count,1)
+
+    async def test_restart_pending_confirmation_and_completion(self):
+        url=b.prepare(self.shop,self.order,self.tx,["client@example.com"])[0]
+        b.apply_webhook(self.shop,url.rsplit("/",1)[1],payload())
+        self.bot.send_message.side_effect=[RuntimeError(),None,None]
+        await b.send_completion(self.shop,self.bot,self.order)
+        self.assertTrue(self.order["business_slot_confirmation_pending"])
+        self.assertTrue(self.order["business_slot_notice_pending"])
+        self.shop.all_orders=copy.deepcopy(self.shop.all_orders)
+        self.shop.all_transactions=copy.deepcopy(self.shop.all_transactions)
+        b._NOTICE_RETRY_AT.clear()
+        ctx=SimpleNamespace(job=SimpleNamespace(data=self.shop),bot=self.bot)
+        await b.notify_job(ctx)
+        await b.notify_job(ctx)
+        self.assertFalse(self.shop.all_orders[0]["business_slot_confirmation_pending"])
+        self.assertFalse(self.shop.all_orders[0]["business_slot_notice_pending"])
+        self.assertEqual(self.bot.send_message.call_count,3)
+        self.assertIn("confirmed!",self.bot.send_message.call_args_list[1].args[1])
+        self.assertIn("Order Completed!",self.bot.send_message.call_args_list[2].args[1])
+
     async def test_error_customer_not_told_failed(self):
         def supplier(*args,**kwargs):
             self.token=kwargs["webhook_url"].rsplit("/",1)[1]
@@ -234,13 +290,13 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_notification_failure_retried(self):
         url=b.prepare(self.shop,self.order,self.tx,["client@example.com"])[0]
         b.apply_webhook(self.shop,url.rsplit("/",1)[1],payload())
-        self.bot.send_message.side_effect=[RuntimeError(),None]
+        self.bot.send_message.side_effect=[RuntimeError(),None,None]
         await b.send_completion(self.shop,self.bot,self.order)
         self.assertTrue(self.order["business_slot_notice_pending"])
         b._NOTICE_RETRY_AT.clear()
         await b.send_completion(self.shop,self.bot,self.order)
         self.assertFalse(self.order["business_slot_notice_pending"])
-        self.assertEqual(self.bot.send_message.call_count,2)
+        self.assertEqual(self.bot.send_message.call_count,3)
     async def test_concurrent_notice_no_duplicate(self):
         url=b.prepare(self.shop,self.order,self.tx,["client@example.com"])[0]
         b.apply_webhook(self.shop,url.rsplit("/",1)[1],payload())
@@ -249,7 +305,7 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.side_effect=send
         await asyncio.gather(b.send_completion(self.shop,self.bot,self.order),
                              b.send_completion(self.shop,self.bot,self.order))
-        self.assertEqual(self.bot.send_message.call_count,1)
+        self.assertEqual(self.bot.send_message.call_count,2)
 
 
 class HTTPTests(unittest.TestCase):
@@ -298,6 +354,7 @@ class ProductionHookTests(unittest.TestCase):
         namespace=dict(requests=self.requests,re=re,BuyerAPIError=BuyerAPIError,business_slot_delivery=b,
             _validate_buyer_api_config=lambda p:{"type":"telegram_buyer","api_key":"FAKE"},
             is_seller_one_business_purchase_id=lambda p:p=="business",
+            is_current_seller_one_business_supplier_id=lambda p:p=="new-slot-19801",
             SELLER_ONE_BUSINESS_API_ID="business",
             buyer_api_endpoint=lambda p,provider:"https://supplier.example"+p,
             seller_api_purchase_path=lambda p:"/purchase",
@@ -314,6 +371,20 @@ class ProductionHookTests(unittest.TestCase):
         self.assertEqual(result["activation_status"],"pending_approval")
         self.assertEqual(self.requests.post.call_args.kwargs["json"]["webhook_url"],"https://shop.example/webhook")
         self.assertFalse(self.requests.post.call_args.kwargs["allow_redirects"])
+    def test_actual_new_business_slot_id_is_not_remapped(self):
+        self.response({"success":True,"orderCode":19801,"status":"processing","accounts":[]})
+        result=self.purchase("new-slot-19801",1,"client@example.com","default",
+                             webhook_url="https://shop.example/webhook")
+        self.assertEqual(result,{"order_code":"19801","activation_status":"pending_approval"})
+        self.assertEqual(self.requests.post.call_args.kwargs["json"]["product_id"],"new-slot-19801")
+        self.assertEqual(self.requests.post.call_count,1)
+
+    def test_new_slot_id_other_provider_rejected(self):
+        with self.assertRaises(BuyerAPIError):
+            self.purchase("new-slot-19801",1,"client@example.com","other",
+                          webhook_url="https://shop.example/webhook")
+        self.requests.post.assert_not_called()
+
     def test_actual_error_reference_saved(self):
         self.response({"success":False,"orderCode":"API_ORDER_42"},500)
         with self.assertRaises(BuyerAPIError) as exc:
@@ -335,5 +406,127 @@ class ProductionHookTests(unittest.TestCase):
         self.assertIn('provider_id == \'default\'',nodes["process_api_shop_purchase"])
 
 
+class LegacyRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.shop,self.order,self.tx=new_shop()
+        self.order.update(failure_category="empty_delivery",delivery_review_required=True,
+                          activation_emails=["client@example.com"],seller_order_codes=["19801"],
+                          activation_results=[{"email":"client@example.com","status":"pending_support",
+                                               "seller_order_code":"19801","delivered_count":0}])
+        self.tx.update(status="Completed")
+        self.tx["meta"]["fulfillment_status"]="pending_support"
+        self.shop.api_product_mappings={"business":{"api_product_id":"business","provider_id":"default",
+                                                     "name":"SLOT CHAT GPT BUSINESS","is_slot_product":True}}
+        self.shop.api_purchase_in_progress=set()
+        self.shop.is_admin=lambda uid: uid==101
+        self.shop.purchase_buyer_api_product=Mock(side_effect=AssertionError("must not purchase"))
+
+    async def test_verified_old_order_no_charge_and_one_notice(self):
+        pairs=b.legacy_recovery_attempts(self.shop,self.order)
+        self.assertEqual(pairs,[{"email":"client@example.com","order_code":"19801","status":"invite_sent"}])
+        self.assertTrue(b.recover_verified_legacy(self.shop,self.order,101,pairs))
+        self.assertEqual(self.order["status"],"Invite Sent")
+        self.assertEqual(self.tx["meta"]["fulfillment_status"],"completed")
+        self.assertEqual(self.order["business_slot_manually_verified_by"],101)
+        self.assertEqual(self.shop.user_wallet,{99:10.0})
+        self.shop.purchase_buyer_api_product.assert_not_called()
+        self.assertFalse(b.recover_verified_legacy(self.shop,self.order,101,pairs))
+        bot=SimpleNamespace(send_message=AsyncMock())
+        await b.send_completion(self.shop,bot,self.order)
+        await b.send_completion(self.shop,bot,self.order)
+        bot.send_message.assert_awaited_once()
+        self.assertIn("Order Completed!",bot.send_message.call_args.args[1])
+
+    async def test_unmatched_wrong_ref_or_refund_never_recover(self):
+        pairs=b.legacy_recovery_attempts(self.shop,self.order)
+        self.assertFalse(b.recover_verified_legacy(self.shop,self.order,99,pairs))
+        self.assertFalse(b.recover_verified_legacy(self.shop,self.order,101,[{**pairs[0],"order_code":"DIFFERENT"}]))
+        for fields in (
+            {"provider_id":"seller2"},{"failure_category":"timeout"},{"delivered_items":["x"]},
+            {"admin_resolution":{"kind":"refund"}},{"seller_order_codes":["different"]},
+            {"activation_results":[]},{"activation_emails":["someone_else@example.com"]},
+            {"refunded_amount":6},
+        ):
+            with self.subTest(fields=fields):
+                copy_order={**self.order,**fields}
+                self.assertFalse(b.legacy_recovery_attempts(self.shop,copy_order))
+        self.assertEqual(self.order["status"],"pending_support")
+        self.assertEqual(self.shop.user_wallet,{99:10.0})
+
+    async def test_legacy_recovery_persistence_failure_rolls_back(self):
+        pairs=b.legacy_recovery_attempts(self.shop,self.order)
+        before=copy.deepcopy(self.order)
+        tx=copy.deepcopy(self.tx)
+        self.shop.save_bot_state_strict.side_effect=RuntimeError()
+        with self.assertRaises(RuntimeError):
+            b.recover_verified_legacy(self.shop,self.order,101,pairs)
+        self.assertEqual(self.order,before)
+        self.assertEqual(self.tx,tx)
+
+
+class ActualCheckoutRoutingTests(unittest.IsolatedAsyncioTestCase):
+    """Execute production mapping recognizer and real customer checkout routing.
+    The provider, wallet reservation, Telegram and persistence are isolated.
+    """
+    async def asyncSetUp(self):
+        import sys
+        import os
+        import secrets
+        from decimal import Decimal
+        source = Path(__file__).with_name("bot.py").read_text()
+        tree = ast.parse(source)
+        self.shop, self.order, self.tx = new_shop()
+        self.mapping = {"api_product_id":"w2_new_business_19801", "provider_id":"default",
+                        "name":"SLOT CHAT GPT BUSINESS ( BH24H )", "custom_name":"Slot ChatGPT Business",
+                        "requires_customer_email":True, "is_slot_product":True, "selling_price":6}
+        self.provider = {"enabled":True,"configured":True,"type":"telegram_buyer"}
+        self.context = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+        self.check = AsyncMock(return_value=True)
+        self.facade = SimpleNamespace(checkout=self.check, valid_reference=b.valid_reference,
+                                      is_supplier_business_slot=b.is_supplier_business_slot)
+        self.reservation = Mock(return_value=(self.order,self.tx))
+        self.ns = dict(sys=sys, os=os, re=re, Decimal=Decimal, secrets=secrets, asyncio=asyncio,
+                       ContextTypes=SimpleNamespace(DEFAULT_TYPE=object), BuyerAPIError=BuyerAPIError,
+                       SELLER_ONE_BUSINESS_API_ID="w1_legacy", SELLER_ONE_BUSINESS_LEGACY_API_ID="legacy",
+                       SELLER_ONE_BUSINESS_SLOT_ID="manual", api_product_mappings={self.mapping["api_product_id"]:self.mapping},
+                       business_slot_delivery=self.facade, dantehub_api=SimpleNamespace(PROVIDER_TYPE="dantehub_v1"),
+                       find_api_shop_mapping=lambda _:self.mapping, is_jero_mapping=lambda _:False,
+                       get_seller_api_provider=lambda _:self.provider, validate_api_shop_purchase=lambda *a:None,
+                       api_mapping_requires_customer_email=lambda m:m.get("requires_customer_email",False),
+                       api_shop_mapping_price=lambda m:m["selling_price"], wallet_usd=lambda v:Decimal(str(v)),
+                       wallet_balance_usd=lambda uid:Decimal("20"), is_valid_customer_email=lambda e:"@" in e,
+                       api_purchase_in_progress=set(), reserve_mapped_wallet_purchase=self.reservation,
+                       t=lambda *a:str(a[-1]))
+        names = {"seller_one_business_remap_id","is_seller_one_business_purchase_id","seller_one_business_checkout_id",
+                 "is_current_seller_one_business_supplier_id","business_invite_uses_seller_api",
+                 "is_admin_business_invite","mapping_provider_id","seller_api_mapping_key","process_api_shop_purchase"}
+        nodes = [n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name in names]
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),"bot.py","exec"),self.ns)
+
+    async def test_actual_customer_checkout_new_supplier_id_uses_webhook_flow(self):
+        self.assertEqual(self.ns["seller_one_business_checkout_id"](self.mapping),self.mapping["api_product_id"])
+        self.assertTrue(self.ns["is_current_seller_one_business_supplier_id"](self.mapping["api_product_id"]))
+        self.assertTrue(await self.ns["process_api_shop_purchase"](self.context,99,"token",1,["client@example.com"],
+                                                                 request_key="one"))
+        self.reservation.assert_called_once()
+        self.check.assert_awaited_once()
+        self.assertEqual(self.check.call_args.args[2],self.mapping)
+        self.assertEqual(self.check.call_args.args[5],["client@example.com"])
+        self.assertEqual(self.ns["api_purchase_in_progress"],set())
+
+    async def test_mapping_flags_and_provider_isolate_regular_products(self):
+        identify=self.ns["seller_one_business_checkout_id"]
+        self.assertIsNone(identify({**self.mapping,"provider_id":"seller2"}))
+        self.assertIsNone(identify({**self.mapping,"name":"Spotify Slot","custom_name":"ChatGPT Business Slot"}))
+        self.assertIsNone(identify({**self.mapping,"name":"ChatGPT Plus Slot"}))
+        self.assertIsNone(identify({**self.mapping,"is_slot_product":False,"requires_customer_email":False}))
+        self.assertEqual(identify({"provider_id":"default","api_product_id":"legacy"}),"w1_legacy")
+        with patch.dict("os.environ",{"SELLER_ONE_BUSINESS_API_ENABLED":"1"}):
+            self.assertEqual(identify({"provider_id":"default","api_product_id":"manual",
+                                       "business_invite_capacity":"unlimited"}),"w1_legacy")
+        self.assertFalse(self.ns["is_current_seller_one_business_supplier_id"]("not-mapped"))
+
+
 if __name__ == "__main__":
     unittest.main()
+
