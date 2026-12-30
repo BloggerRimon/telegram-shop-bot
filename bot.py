@@ -2479,10 +2479,16 @@ def purchase_buyer_api_product(
     if provider_type == "jero_reseller":
         # Jero orders must go through the durable order flow (jero_reserve_order).
         raise BuyerAPIError("Jero purchases use the durable supplier order flow.", "config")
-    business_activation = (
+    legacy_business_activation = (
         provider_type == "telegram_buyer"
         and provider_id == "default"
         and is_seller_one_business_purchase_id(api_product_id)
+    )
+    business_activation = legacy_business_activation or (
+        provider_type == "telegram_buyer"
+        and provider_id == "default"
+        and bool(webhook_url)
+        and is_current_seller_one_business_supplier_id(api_product_id)
     )
     if webhook_url and not business_activation:
         raise BuyerAPIError("Business Slot webhook is not supported for this product.", "not_sent")
@@ -2490,7 +2496,8 @@ def purchase_buyer_api_product(
         customer_email = str(customer_email or "").strip()
         if not customer_email:
             raise BuyerAPIError("A customer email is required for this Business Slot.", "not_sent")
-        api_product_id = SELLER_ONE_BUSINESS_API_ID
+        if legacy_business_activation:
+            api_product_id = SELLER_ONE_BUSINESS_API_ID
     headers = None
     if provider_type == "warzone_v1":
         # A read-only request must succeed before creating a chargeable order.
@@ -10202,9 +10209,13 @@ def order_review_keyboard(order):
             [ops_button("Check Order", f"order:{order_id}"),
              ops_button("Customer Profile", f"profile:{order['user_id']}")],
         ])
+    recovery_rows = []
+    if business_slot_delivery.legacy_recovery_attempts(sys.modules[__name__], order):
+        recovery_rows = [[InlineKeyboardButton("✅ Verify Invite Sent", callback_data=f"business_slot_recover:{order_id}")]]
     return styled_admin_keyboard([
         [ops_button("🔍 Check Order", f"order:{order_id}"),
          ops_button("👤 Customer Profile", f"profile:{order['user_id']}")],
+        *recovery_rows,
         [ops_button("✅ Problem Solved", f"review:{order_id}:any")],
         [ops_button("↩️ Refund Sent", f"review:{order_id}:refund"),
          ops_button("📦 Account Sent", f"review:{order_id}:delivery")],
@@ -12619,6 +12630,29 @@ def is_seller_one_business_purchase_id(api_product_id):
     )
 
 
+def seller_one_business_checkout_id(mapping: dict) -> str | None:
+    """Recognize a current Seller 1 Business slot from its supplier metadata.
+    Existing explicit legacy remaps retain their previous target. New mappings
+    use their exact live supplier ID, not a stale hard-coded replacement.
+    """
+    if not isinstance(mapping, dict) or mapping_provider_id(mapping) != "default":
+        return None
+    api_id = str(mapping.get("api_product_id") or "").strip()
+    if is_admin_business_invite(mapping):
+        return SELLER_ONE_BUSINESS_API_ID if business_invite_uses_seller_api(mapping) else None
+    if is_seller_one_business_purchase_id(api_id):
+        return SELLER_ONE_BUSINESS_API_ID
+    if not business_slot_delivery.is_supplier_business_slot(mapping):
+        return None
+    return business_slot_delivery.valid_reference(api_id) or None
+
+
+def is_current_seller_one_business_supplier_id(api_product_id):
+    product_id = str(api_product_id or "").strip()
+    mapping = api_product_mappings.get(seller_api_mapping_key(product_id, "default"))
+    return bool(mapping and seller_one_business_checkout_id(mapping) == product_id)
+
+
 def business_invite_uses_seller_api(mapping):
     return is_admin_business_invite(mapping) and (
         os.getenv("SELLER_ONE_BUSINESS_API_ENABLED") == "1"
@@ -14191,7 +14225,7 @@ async def process_api_shop_purchase(
             return False
         order, tx = reservation
         if (requires_email and provider_id == "default" and provider.get("type") == "telegram_buyer"
-                and is_seller_one_business_purchase_id(mapping.get("api_product_id"))):
+                and seller_one_business_checkout_id(mapping)):
             return await business_slot_delivery.checkout(
                 sys.modules[__name__], context, mapping, order, tx, customer_emails,
             )
@@ -23636,6 +23670,55 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             shop_return_keyboard(user_id=user_id),
             shop_return_keyboard(styled=False, user_id=user_id),
         )
+        return
+
+    if data.startswith("business_slot_recover:"):
+        if not private_customer_admin(update):
+            return
+        raw = data.partition(":")[2]
+        if not re.fullmatch(r"[0-9]{1,12}", raw):
+            return
+        order = find_order_by_id(int(raw))
+        pairs = business_slot_delivery.legacy_recovery_attempts(sys.modules[__name__], order or {})
+        if not pairs:
+            await query.message.reply_text("This order cannot safely be recovered. Check its current status.")
+            return
+        nonce = secrets.token_urlsafe(10)
+        context.user_data["business_slot_recovery"] = (int(raw), nonce, pairs, time.monotonic() + 300)
+        lines = "\n".join(f"• {p['email']} — Supplier #{p['order_code']}" for p in pairs)
+        await query.message.reply_text(
+            f"Order #{raw} — Verify invite delivery\n\n{lines}\n\n"
+            "Confirm ONLY after matching every supplier order reference and email in Seller 1 history "
+            "and verifying that the invitation has been sent. This sends a completion notification, "
+            "without placing a new order or changing the customer's balance.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                "✅ All invites verified — notify customer", callback_data=f"business_slot_recover_confirm:{raw}:{nonce}")]]),
+        )
+        return
+
+    if data.startswith("business_slot_recover_confirm:"):
+        if not private_customer_admin(update):
+            return
+        parts = data.split(":")
+        pending = context.user_data.get("business_slot_recovery")
+        if (len(parts) != 3 or not pending or not parts[1].isdigit()
+                or pending[:2] != (int(parts[1]), parts[2]) or time.monotonic() > pending[3]):
+            await query.message.reply_text("Verification expired. Reopen the order.")
+            return
+        context.user_data.pop("business_slot_recovery", None)
+        order = find_order_by_id(pending[0])
+        if not order:
+            return
+        try:
+            recovered = business_slot_delivery.recover_verified_legacy(sys.modules[__name__], order, user_id, pending[2])
+        except Exception as exc:
+            print(f"Business Slot legacy recovery save failed: {type(exc).__name__}")
+            recovered = False
+        if recovered:
+            await business_slot_delivery.send_completion(sys.modules[__name__], context.bot, order)
+            await query.message.reply_text("Invite delivery verified. Order completed; customer notification sent or queued.")
+        else:
+            await query.message.reply_text("Order changed or was already resolved; no changes made.")
         return
 
     if data.startswith("business_invite_sent:"):
