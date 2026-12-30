@@ -545,10 +545,24 @@ def test_business_api_checkout_is_durable_and_never_repeats(wallet, monkeypatch,
         expected = ("✅ Order confirmed!\nWe aim to send your ChatGPT Business workspace invite to "
                     f"{email} within 1–3 hours. Please check your inbox and spam folder.")
         assert sum(c.args == (uid, expected) for c in wallet.bot.send_message.await_args_list) == 1
+        for admin_id in bot.ADMIN_IDS:
+            receipts = [c.args[1] for c in wallet.bot.send_message.await_args_list if c.args[0] == admin_id
+                        and "BUSINESS SLOT ORDER" in c.args[1]]
+            assert len(receipts) == 1
+            assert f"Shop order: #{order['id']}" in receipts[0]
+            assert f"Activation email: {email}" in receipts[0]
+            assert "Seller 1 order: #API_ORDER_TEST" in receipts[0]
     else:
         assert order["status"] == "pending_support" and order["delivery_review_required"]
         assert not order.get("seller_order_code")
-        bot.notify_admin_api_purchase_failure.assert_awaited_once()
+        bot.notify_admin_api_purchase_failure.assert_not_awaited()
+        for admin_id in bot.ADMIN_IDS:
+            receipts = [c.args[1] for c in wallet.bot.send_message.await_args_list if c.args[0] == admin_id
+                        and "BUSINESS SLOT ORDER" in c.args[1]]
+            assert len(receipts) == 1
+            assert f"Shop order: #{order['id']}" in receipts[0]
+            assert f"Activation email: {email}" in receipts[0]
+            assert "Seller 1 order: Not returned yet" in receipts[0]
         assert any("do not reorder" in c.args[1] for c in wallet.bot.send_message.await_args_list if c.args[0] == uid)
 
     # Simulate the documented supplier completion after customer checkout and reload.
@@ -612,3 +626,4 @@ def test_reimported_business_listing_records_email_invites_without_accounts(
     assert not order.get("delivery_review_required")
     assert not order.get("delivered_items")
     assert saved["user_wallet"][str(uid)] == 5.5
+
