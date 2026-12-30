@@ -23,6 +23,8 @@ FAILURE_STATES = {"failed", "failure", "error", "cancelled", "canceled", "refund
 COMPLETE_STATES = {"completed", "invite_sent", "invited", "delivered", "fulfilled"}
 _NOTICE_IN_FLIGHT = set()
 _NOTICE_RETRY_AT = {}
+_ADMIN_NOTICE_IN_FLIGHT = set()
+_ADMIN_NOTICE_RETRY_AT = {}
 
 
 def valid_reference(value):
@@ -179,6 +181,7 @@ def prepare(shop, order, tx, emails, *, supplier_product_id=None, legacy_admin_n
             order.update(business_invite=True, supplier_product_id=supplier_product_id,
                          business_slot_receipt_version=2, business_slot_confirmation_pending=False,
                          business_slot_legacy_admin_notice=legacy_admin_notice,
+                         business_slot_admin_notice_version=1, business_slot_admin_notices={},
                          activation_emails=list(emails),
                          business_slot_attempts=[{"email": email, "token_hash": _hash(token),
                                                   "status": "prepared", "order_code": ""}
@@ -396,17 +399,82 @@ async def send_completion(shop, bot, order):
         _NOTICE_IN_FLIGHT.discard(key)
 
 
+def _admin_receipt_snapshot(order):
+    """A new receipt or a material reference/acceptance update, not every poll."""
+    if order.get("business_slot_admin_notice_version") != 1:
+        return None
+    if not (_active(order) or _complete_order(order)):
+        return None
+    attempts = order["business_slot_attempts"]
+    if any(a["status"] == "prepared" for a in attempts):
+        return None
+    accepted = all(a["status"] in {"pending_approval", "invite_sent"} for a in attempts)
+    refs = [valid_reference(a.get("order_code")) for a in attempts]
+    signature = hashlib.sha256(json.dumps([accepted, refs], separators=(",", ":")).encode()).hexdigest()
+    status = ("Invite sent" if _complete_order(order) else
+              "Accepted — awaiting invitation" if accepted else "Needs review — supplier outcome not confirmed")
+    return signature, refs, status
+
+
+def _admin_receipt_text(order, refs, status, *, update=False):
+    title = "🔄 BUSINESS SLOT ORDER UPDATE" if update else "📦 NEW BUSINESS SLOT ORDER"
+    lines = [title, "", f"Shop order: #{order['id']}", "Product: ChatGPT Business Slot",
+             f"Customer Telegram ID: {order['user_id']}", "Supplier: Seller API 1",
+             f"Quantity: {order['qty']}", f"Status: {status}"]
+    if order.get("total") is not None:
+        lines.append(f"Payment: ${order['total']}")
+    for i, (email, ref) in enumerate(zip(order["activation_emails"], refs), 1):
+        lines.extend(["", f"Activation email{f' ({i})' if len(refs) > 1 else ''}: {email}",
+                      f"Seller 1 order{f' ({i})' if len(refs) > 1 else ''}: "
+                      f"{'#' + ref if ref else 'Not returned yet'}"])
+    if "Needs review" in status:
+        lines.extend(["", "Do not re-submit; verify the existing supplier order."])
+    return "\n".join(lines)
+
+
+async def send_admin_receipt(shop, bot, order):
+    """Retry only missed admin receipts; never charge or retry a supplier purchase."""
+    snapshot = _admin_receipt_snapshot(order)
+    if not snapshot:
+        return
+    signature, refs, status = snapshot
+    for admin_id in shop.ADMIN_IDS:
+        admin_key = str(admin_id)
+        key = (str(order["id"]), admin_key)
+        previous = order.get("business_slot_admin_notices", {}).get(admin_key)
+        if (previous == signature or key in _ADMIN_NOTICE_IN_FLIGHT
+                or time.monotonic() < _ADMIN_NOTICE_RETRY_AT.get(key, 0)):
+            continue
+        _ADMIN_NOTICE_IN_FLIGHT.add(key)
+        try:
+            await bot.send_message(admin_id, _admin_receipt_text(order, refs, status, update=bool(previous)),
+                                   reply_markup=shop.order_review_keyboard(order))
+            with shop.topup_credit_lock:
+                tx = _transaction(shop, order)
+                if tx is not None and (_active(order) or _complete_order(order)):
+                    def change():
+                        order.setdefault("business_slot_admin_notices", {})[admin_key] = signature
+                    _save(shop, order, tx, change)
+            _ADMIN_NOTICE_RETRY_AT.pop(key, None)
+        except Exception as exc:
+            _ADMIN_NOTICE_RETRY_AT[key] = time.monotonic() + 60
+            print(f"Business Slot admin receipt pending: {type(exc).__name__}")
+        finally:
+            _ADMIN_NOTICE_IN_FLIGHT.discard(key)
+
+
 async def notify_job(context):
     shop = context.job.data
     for order in list(shop.all_orders):
         if _notice_eligible(order):
             await send_completion(shop, context.bot, order)
+        if _admin_receipt_snapshot(order):
+            await send_admin_receipt(shop, context.bot, order)
 
 
 async def checkout(shop, context, mapping, order, tx, emails):
     """Only Seller One Business checkout; normal account purchases unchanged."""
     user_id = int(order["user_id"])
-    first_error = None
     try:
         supplier_id = shop.seller_one_business_checkout_id(mapping)
         if not supplier_id:
@@ -422,11 +490,9 @@ async def checkout(shop, context, mapping, order, tx, emails):
                 result = await asyncio.to_thread(shop.purchase_buyer_api_product,
                     supplier_id, 1, email, "default", webhook_url=url)
             except shop.BuyerAPIError as exc:
-                first_error = first_error or exc
                 record_purchase(shop, order, index, error=exc)
             except Exception:
                 error = shop.BuyerAPIError("Unknown supplier outcome.", "unknown")
-                first_error = first_error or error
                 record_purchase(shop, order, index, error=error)
             else:
                 record_purchase(shop, order, index, result=result)
@@ -439,7 +505,13 @@ async def checkout(shop, context, mapping, order, tx, emails):
             pass
         for admin_id in shop.ADMIN_IDS:
             try:
-                await context.bot.send_message(admin_id, f"Business Slot order #{order['id']} needs review. Do not re-submit automatically.")
+                attempts = order.get("business_slot_attempts", [])
+                refs = [valid_reference(a.get("order_code")) for a in attempts]
+                review_order = dict(order, activation_emails=list(emails))
+                refs += [""] * max(0, len(emails) - len(refs))
+                await context.bot.send_message(admin_id,
+                    _admin_receipt_text(review_order, refs, "Needs review — checkout interrupted"),
+                    reply_markup=shop.order_review_keyboard(order))
             except Exception:
                 pass
         return False
@@ -454,24 +526,5 @@ async def checkout(shop, context, mapping, order, tx, emails):
                 "Please do not reorder. We will notify you when your workspace invite is sent.")
         except Exception as exc:
             print(f"Business Slot processing notice failed: {type(exc).__name__}")
-    if order["status"] == "pending_support" and first_error is not None:
-        await shop.notify_admin_api_purchase_failure(
-            context.bot, user_id, order, mapping, order["qty"], order.get("unit_price", 0),
-            order.get("total", 0), first_error, emails, order.get("activation_results", []),
-        )
-        return False
-    for admin_id in shop.ADMIN_IDS:
-        try:
-            if shop.is_admin_business_invite(mapping):
-                notice = (f"ChatGPT Business invite · Order #{order['id']}\n"
-                          f"Buyer: {shop.format_user_link(user_id)} (<code>{user_id}</code>)\n"
-                          f"Activation email: <code>{shop.escape_html(emails[0])}</code>\nQuantity: 1")
-                await context.bot.send_message(admin_id, notice, parse_mode="HTML",
-                                               reply_markup=shop.order_review_keyboard(order))
-            else:
-                await context.bot.send_message(admin_id, f"Business invite order #{order['id']} · {order['status']}",
-                                               reply_markup=shop.order_review_keyboard(order))
-        except Exception as exc:
-            print(f"Business Slot admin notice failed: {type(exc).__name__}")
+    await send_admin_receipt(shop, context.bot, order)
     return order["status"] in {"Processing", "Invite Sent"}
-
