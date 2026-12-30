@@ -208,6 +208,8 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         b._NOTICE_IN_FLIGHT.clear()
         b._NOTICE_RETRY_AT.clear()
+        b._ADMIN_NOTICE_IN_FLIGHT.clear()
+        b._ADMIN_NOTICE_RETRY_AT.clear()
         self.shop,self.order,self.tx=new_shop()
         self.bot=SimpleNamespace(send_message=AsyncMock())
         self.context=SimpleNamespace(bot=self.bot)
@@ -253,7 +255,7 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_restart_pending_confirmation_and_completion(self):
         url=b.prepare(self.shop,self.order,self.tx,["client@example.com"])[0]
         b.apply_webhook(self.shop,url.rsplit("/",1)[1],payload())
-        self.bot.send_message.side_effect=[RuntimeError(),None,None]
+        self.bot.send_message.side_effect=[RuntimeError(),None,None,None]
         await b.send_completion(self.shop,self.bot,self.order)
         self.assertTrue(self.order["business_slot_confirmation_pending"])
         self.assertTrue(self.order["business_slot_notice_pending"])
@@ -265,7 +267,7 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         await b.notify_job(ctx)
         self.assertFalse(self.shop.all_orders[0]["business_slot_confirmation_pending"])
         self.assertFalse(self.shop.all_orders[0]["business_slot_notice_pending"])
-        self.assertEqual(self.bot.send_message.call_count,3)
+        self.assertEqual(self.bot.send_message.call_count,4)
         self.assertIn("confirmed!",self.bot.send_message.call_args_list[1].args[1])
         self.assertIn("Order Completed!",self.bot.send_message.call_args_list[2].args[1])
 
@@ -306,6 +308,92 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(b.send_completion(self.shop,self.bot,self.order),
                              b.send_completion(self.shop,self.bot,self.order))
         self.assertEqual(self.bot.send_message.call_count,2)
+
+    async def test_admin_receipt_exact_order_email_supplier_id(self):
+        self.assertTrue(await self.checkout(lambda *a,**kw:
+            {"order_code":"19801","activation_status":"pending_approval"}))
+        notices = [c.args[1] for c in self.bot.send_message.call_args_list if c.args[0] == 101]
+        self.assertEqual(len(notices), 1)
+        for expected in ("Shop order: #42", "Activation email: client@example.com",
+                         "Seller 1 order: #19801", "Customer Telegram ID: 99",
+                         "Quantity: 1", "Accepted — awaiting invitation"):
+            self.assertIn(expected, notices[0])
+        self.assertNotIn("token_hash", notices[0])
+        self.assertTrue(self.order["business_slot_admin_notices"]["101"])
+        self.assertEqual(self.shop.user_orders[99][0]["business_slot_admin_notices"],
+                         self.order["business_slot_admin_notices"])
+        await b.send_admin_receipt(self.shop,self.bot,self.order)
+        self.assertEqual(sum(c.args[0] == 101 for c in self.bot.send_message.call_args_list), 1)
+        self.shop.notify_admin_api_purchase_failure.assert_not_awaited()
+
+    async def test_admin_receipt_late_reference_and_restart_deduplicated(self):
+        def supplier(*args, **kwargs):
+            self.token = kwargs["webhook_url"].rsplit("/",1)[1]
+            raise BuyerAPIError("timeout","unknown")
+        self.assertFalse(await self.checkout(supplier))
+        notices = [c.args[1] for c in self.bot.send_message.call_args_list if c.args[0] == 101]
+        self.assertEqual(len(notices),1)
+        self.assertIn("Not returned yet",notices[0])
+        self.assertIn("Activation email: client@example.com",notices[0])
+        self.assertIn("Needs review",notices[0])
+        self.shop.all_orders = copy.deepcopy(self.shop.all_orders)
+        self.shop.all_transactions = copy.deepcopy(self.shop.all_transactions)
+        self.assertEqual(b.apply_webhook(self.shop,self.token,payload(ref=19801))[0],200)
+        ctx=SimpleNamespace(job=SimpleNamespace(data=self.shop),bot=self.bot)
+        await b.notify_job(ctx)
+        await b.notify_job(ctx)
+        self.assertEqual(b.apply_webhook(self.shop,self.token,payload(ref=19801))[0],200)
+        await b.notify_job(ctx)
+        notices = [c.args[1] for c in self.bot.send_message.call_args_list if c.args[0] == 101]
+        self.assertEqual(len(notices),2)
+        self.assertIn("ORDER UPDATE",notices[1])
+        self.assertIn("Seller 1 order: #19801",notices[1])
+        self.assertIn("Invite sent",notices[1])
+        self.assertEqual(self.shop.purchase_buyer_api_product.call_count,1)
+        customer = [c.args[1] for c in self.bot.send_message.call_args_list if c.args[0] == 99]
+        self.assertIn("confirmed!",customer[-2])
+        self.assertIn("Order Completed!",customer[-1])
+        self.assertEqual(self.shop.user_wallet,{99:10.0})
+
+    async def test_admin_receipt_per_admin_retry_and_no_customer_interference(self):
+        self.shop.ADMIN_IDS = [101,102]
+        async def send(recipient, message, **kw):
+            if recipient == 102:
+                raise RuntimeError("unavailable")
+        self.bot.send_message.side_effect = send
+        self.assertTrue(await self.checkout(lambda *a,**kw:
+            {"order_code":"19801","activation_status":"invite_sent"}))
+        self.assertEqual(set(self.order["business_slot_admin_notices"]),{"101"})
+        self.assertFalse(self.order["business_slot_notice_pending"])
+        self.bot.send_message.side_effect = None
+        b._ADMIN_NOTICE_RETRY_AT.clear()
+        await asyncio.gather(b.send_admin_receipt(self.shop,self.bot,self.order),
+                             b.send_admin_receipt(self.shop,self.bot,self.order))
+        self.assertEqual(set(self.order["business_slot_admin_notices"]),{"101","102"})
+        recipients = [c.args[0] for c in self.bot.send_message.call_args_list]
+        self.assertEqual(recipients.count(99),2)
+        self.assertEqual(recipients.count(101),1)
+        self.assertEqual(recipients.count(102),2)
+
+    async def test_admin_receipt_pairs_multiple_emails_with_reference(self):
+        shop,order,tx = new_shop(("first@example.com","second@example.com"))
+        shop.purchase_buyer_api_product = Mock(side_effect=[
+            {"order_code":"19801","activation_status":"pending_approval"},
+            {"order_code":"19802","activation_status":"invite_sent"}])
+        self.assertTrue(await b.checkout(shop,self.context,{},order,tx,order.get("activation_emails",
+                                         ["first@example.com","second@example.com"])))
+        receipt = [c.args[1] for c in self.bot.send_message.call_args_list if c.args[0]==101]
+        self.assertEqual(len(receipt),1)
+        self.assertIn("Activation email (1): first@example.com\nSeller 1 order (1): #19801",receipt[0])
+        self.assertIn("Activation email (2): second@example.com\nSeller 1 order (2): #19802",receipt[0])
+
+    async def test_no_retroactive_admin_notification_for_old_orders(self):
+        url=b.prepare(self.shop,self.order,self.tx,["client@example.com"])[0]
+        self.order.pop("business_slot_admin_notice_version")
+        b.apply_webhook(self.shop,url.rsplit("/",1)[1],payload())
+        ctx=SimpleNamespace(job=SimpleNamespace(data=self.shop),bot=self.bot)
+        await b.notify_job(ctx)
+        self.assertEqual([c.args[0] for c in self.bot.send_message.call_args_list],[99,99])
 
 
 class HTTPTests(unittest.TestCase):
