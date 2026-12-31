@@ -1,4 +1,4 @@
-"""Seller One Business Slot completion; independent of other supplier/payment flows.
+"""Seller One email-activation Slot completion; independent of other supplier/payment flows.
 
 Contract: https://mytodolist.id.vn/api/telegram-buyer/docs, sections 2.3-2.4.
 The provider documents no signature or order-status endpoint. An independent
@@ -34,19 +34,35 @@ def valid_reference(value):
     return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", value) else ""
 
 
-def is_supplier_business_slot(mapping):
-    """Recognize only the supplier name + activation metadata, never custom labels."""
+def is_supplier_invitation_slot(mapping):
+    """Use supplier slot metadata, never an admin's custom name or buyer_input.
+    Older imports may have only the supplier name and the requires-email flag.
+    A regular email-input product is not necessarily an invitation product.
+    """
     if not isinstance(mapping, dict):
         return False
-    name = re.sub(r"[^a-z0-9]+", " ", str(mapping.get("name") or "").casefold()).strip()
-    name = re.sub(r"\bchat\s+gpt\b", "chatgpt", name)
-    words = set(name.split())
     flags = lambda keys: any(mapping.get(k) is True or str(mapping.get(k)).strip().lower() in {"1", "true", "yes", "slot", "on"} for k in keys)
     slot = flags(("is_slot_product", "isSlotProduct"))
     email = flags(("requires_customer_email", "requiresCustomerEmail"))
-    # The currently sold listing can be named SLOT CHAT GPT BUSINESS (BH24H).
-    # Both brand and plan must match, with an explicit slot/email indicator.
-    return {"chatgpt", "business"} <= words and (slot or ("slot" in words and email))
+    words = set(re.sub(r"[^a-z0-9]+", " ", str(mapping.get("name") or "").casefold()).split())
+    return slot or ("slot" in words and email)
+
+
+def is_supplier_business_slot(mapping):
+    """Compatibility: preserve the established Business message wording."""
+    if not is_supplier_invitation_slot(mapping):
+        return False
+    name = re.sub(r"[^a-z0-9]+", " ", str(mapping.get("name") or "").casefold()).strip()
+    name = re.sub(r"\bchat\s+gpt\b", "chatgpt", name)
+    return {"chatgpt", "business"} <= set(name.split())
+
+
+def _non_business_slot_name(shop, mapping, order, supplier_id):
+    # Keep existing Business notices and callback records compatible.
+    if supplier_id == shop.SELLER_ONE_BUSINESS_API_ID or is_supplier_business_slot(mapping):
+        return ""
+    raw = order.get("product") or mapping.get("custom_name") or mapping.get("name") or "Email Activation Slot"
+    return " ".join(str(raw).split())[:200] or "Email Activation Slot"
 
 
 def _sources(payload):
@@ -159,7 +175,7 @@ def _aggregate(shop, order, tx):
         order.setdefault("business_slot_notice_pending", True)
 
 
-def prepare(shop, order, tx, emails, *, supplier_product_id=None, legacy_admin_notice=False):
+def prepare(shop, order, tx, emails, *, supplier_product_id=None, legacy_admin_notice=False, slot_product_name=""):
     """Create durable per-email callback authentication before sending any POST."""
     base = shop.PUBLIC_SITE_URL.rstrip("/")
     parsed = urlsplit(base)
@@ -186,6 +202,8 @@ def prepare(shop, order, tx, emails, *, supplier_product_id=None, legacy_admin_n
                          business_slot_attempts=[{"email": email, "token_hash": _hash(token),
                                                   "status": "prepared", "order_code": ""}
                                                  for email, token in zip(emails, tokens)])
+            if slot_product_name:
+                order["seller_one_slot_product_name"] = slot_product_name
             _aggregate(shop, order, tx)
         _save(shop, order, tx, change)
     return [base + PATH_PREFIX + token for token in tokens]
@@ -260,7 +278,7 @@ def apply_webhook(shop, token, payload):
 
 
 def legacy_recovery_attempts(shop, order):
-    """Only old, already-paid, empty-delivery Business slots with proven references.
+    """Only old, already-paid, empty-delivery Seller 1 slots with proven references.
     This never treats an error or a supplier receipt alone as delivery proof.
     An admin must independently verify every invite before calling recovery.
     """
@@ -310,6 +328,10 @@ def recover_verified_legacy(shop, order, admin_id, expected):
             order.update(business_invite=True, business_slot_attempts=copy.deepcopy(pairs),
                          business_slot_manually_verified_at=shop.now_dt(),
                          business_slot_manually_verified_by=admin_id)
+            mapping = shop.api_product_mappings[str(order["api_product_id"])]
+            label = _non_business_slot_name(shop, mapping, order, shop.seller_one_business_checkout_id(mapping))
+            if label:
+                order["seller_one_slot_product_name"] = label
             _aggregate(shop,order,tx)
         _save(shop,order,tx,change)
         return True
@@ -363,10 +385,14 @@ async def send_completion(shop, bot, order):
     _NOTICE_IN_FLIGHT.add(key)
     try:
         emails = "\n".join(order["activation_emails"])
+        slot_name = order.get("seller_one_slot_product_name")
+        product_name = slot_name or "ChatGPT Business"
+        invitation = "activation invitation" if slot_name else "workspace invitation"
+        invite = "activation invitation" if slot_name else "workspace invite"
         if order.get("business_slot_confirmation_pending"):
             message = (f"✅ Order #{order['id']} confirmed!\n\n"
-                       f"Your ChatGPT Business order has been accepted. Activation email(s):\n{emails}\n\n"
-                       "We will notify you when the workspace invitation has been sent. Please do not reorder.")
+                       f"Your {product_name} order has been accepted. Activation email(s):\n{emails}\n\n"
+                       f"We will notify you when the {invitation} has been sent. Please do not reorder.")
             if order.get("business_slot_legacy_admin_notice") and not _complete_order(order):
                 message = ("✅ Order confirmed!\nWe aim to send your ChatGPT Business workspace invite to "
                            f"{emails} within 1–3 hours. Please check your inbox and spam folder.")
@@ -381,8 +407,8 @@ async def send_completion(shop, bot, order):
                 _save(shop, order, tx, confirm)
         if _complete_order(order) and order.get("business_slot_notice_pending"):
             await bot.send_message(order["user_id"],
-                f"✅ Order Completed!\n\nChatGPT Business · Order #{order['id']}\n"
-                f"Your workspace invite has been sent to:\n{emails}\n\n"
+                f"✅ Order Completed!\n\n{product_name} · Order #{order['id']}\n"
+                f"Your {invite} has been sent to:\n{emails}\n\n"
                 "Please check your email inbox and spam folder, then accept the invitation.")
             with shop.topup_credit_lock:
                 tx = _transaction(shop, order)
@@ -417,8 +443,10 @@ def _admin_receipt_snapshot(order):
 
 
 def _admin_receipt_text(order, refs, status, *, update=False):
-    title = "🔄 BUSINESS SLOT ORDER UPDATE" if update else "📦 NEW BUSINESS SLOT ORDER"
-    lines = [title, "", f"Shop order: #{order['id']}", "Product: ChatGPT Business Slot",
+    slot_name = order.get("seller_one_slot_product_name")
+    kind = "SLOT" if slot_name else "BUSINESS SLOT"
+    title = f"🔄 {kind} ORDER UPDATE" if update else f"📦 NEW {kind} ORDER"
+    lines = [title, "", f"Shop order: #{order['id']}", f"Product: {slot_name or 'ChatGPT Business Slot'}",
              f"Customer Telegram ID: {order['user_id']}", "Supplier: Seller API 1",
              f"Quantity: {order['qty']}", f"Status: {status}"]
     if order.get("total") is not None:
@@ -473,14 +501,16 @@ async def notify_job(context):
 
 
 async def checkout(shop, context, mapping, order, tx, emails):
-    """Only Seller One Business checkout; normal account purchases unchanged."""
+    """Only Seller One invitation slot checkout; normal account purchases unchanged."""
     user_id = int(order["user_id"])
+    slot_name = ""
     try:
         supplier_id = shop.seller_one_business_checkout_id(mapping)
         if not supplier_id:
-            raise ValueError("Business Slot mapping is no longer recognized")
+            raise ValueError("Seller 1 slot mapping is no longer recognized")
+        slot_name = _non_business_slot_name(shop, mapping, order, supplier_id)
         urls = prepare(shop, order, tx, emails, supplier_product_id=supplier_id,
-                       legacy_admin_notice=shop.is_admin_business_invite(mapping))
+                       legacy_admin_notice=shop.is_admin_business_invite(mapping), slot_product_name=slot_name)
         print(f"Business Slot checkout routed: order={order['id']} supplier_product={supplier_id}")
         for index, (email, url) in enumerate(zip(emails, urls)):
             # Never submit an additional charge after an admin closes/refunds the order.
@@ -508,6 +538,8 @@ async def checkout(shop, context, mapping, order, tx, emails):
                 attempts = order.get("business_slot_attempts", [])
                 refs = [valid_reference(a.get("order_code")) for a in attempts]
                 review_order = dict(order, activation_emails=list(emails))
+                if slot_name:
+                    review_order["seller_one_slot_product_name"] = slot_name
                 refs += [""] * max(0, len(emails) - len(refs))
                 await context.bot.send_message(admin_id,
                     _admin_receipt_text(review_order, refs, "Needs review — checkout interrupted"),
@@ -523,7 +555,7 @@ async def checkout(shop, context, mapping, order, tx, emails):
         try:
             await context.bot.send_message(user_id,
                 f"⏳ Order #{order['id']} received. We are verifying the supplier's response. "
-                "Please do not reorder. We will notify you when your workspace invite is sent.")
+                f"Please do not reorder. We will notify you when your {'activation invitation' if slot_name else 'workspace invite'} is sent.")
         except Exception as exc:
             print(f"Business Slot processing notice failed: {type(exc).__name__}")
     await send_admin_receipt(shop, context.bot, order)

@@ -89,6 +89,26 @@ class ContractTests(unittest.TestCase):
         ):
             self.assertFalse(b.is_supplier_business_slot(mapping), mapping)
 
+    def test_all_supplier_slot_metadata_independent_of_brand(self):
+        for mapping in (
+            {"name":"Slot Gemini AI Pro 5TB 6 Months (24H Warranty)","is_slot_product":True},
+            {"name":"Gemini AI Pro","isSlotProduct":1,"requiresCustomerEmail":True},
+            {"name":"SLOT GEMINI AI PRO FAMILY 6 MONTHS","requires_customer_email":"true"},
+            {"name":"Spotify Family","is_slot_product":"yes"},
+            {"name":"Future product","isSlotProduct":"slot"},
+            {"name":"New Family Activation","is_slot_product":True,"requires_customer_email":False},
+        ):
+            self.assertTrue(b.is_supplier_invitation_slot(mapping),mapping)
+        for mapping in (
+            {"name":"Gemini Random Account","requires_customer_email":True},
+            {"name":"Netflix account","custom_name":"Slot Netflix","buyer_input":"email"},
+            {"name":"ChatGPT Plus Slot","is_slot_product":False,"requires_customer_email":False},
+            {"name":"Product","isSlotProduct":"no"},
+            {"name":"Slot","buyer_input":"email"},
+            None,
+        ):
+            self.assertFalse(b.is_supplier_invitation_slot(mapping),mapping)
+
     def test_explicit_ref_alias(self):
         self.assertEqual(b.order_reference({"data":{"order_id":"A"}}), "A")
     def test_invalid_reference(self):
@@ -395,6 +415,73 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         await b.notify_job(ctx)
         self.assertEqual([c.args[0] for c in self.bot.send_message.call_args_list],[99,99])
 
+    async def test_gemini_pending_receipt_then_invite_with_exact_names_and_refs(self):
+        name="Slot Gemini AI Pro 5TB 6 Months (24H Warranty)"
+        mapping={"api_product_id":"gemini-six-months","name":name,"is_slot_product":True}
+        self.order.update(product=name,total=4.5)
+        def supplier(product,qty,email,provider,webhook_url):
+            self.assertEqual((product,qty,email,provider),("gemini-six-months",1,"client@example.com","default"))
+            self.token=webhook_url.rsplit("/",1)[1]
+            self.assertEqual(self.order["seller_one_slot_product_name"],name)
+            return {"order_code":"19892","activation_status":"pending_approval"}
+        self.shop.purchase_buyer_api_product=Mock(side_effect=supplier)
+        self.assertTrue(await b.checkout(self.shop,self.context,mapping,self.order,self.tx,["client@example.com"]))
+        self.assertEqual(self.order["status"],"Processing")
+        self.assertEqual(self.order["seller_order_code"],"19892")
+        self.assertNotIn("failure_category",self.order)
+        self.assertNotIn("delivery_review_required",self.order)
+        self.assertEqual(self.tx["meta"]["fulfillment_status"],"processing")
+        self.assertEqual(self.shop.user_wallet,{99:10.0})
+        buyer=[c.args[1] for c in self.bot.send_message.call_args_list if c.args[0]==99]
+        admin=[c.args[1] for c in self.bot.send_message.call_args_list if c.args[0]==101]
+        self.assertEqual(len(buyer),1)
+        self.assertIn(name,buyer[0])
+        self.assertIn("confirmed!",buyer[0])
+        self.assertNotIn("ChatGPT",buyer[0])
+        self.assertEqual(len(admin),1)
+        for line in ("NEW SLOT ORDER","Shop order: #42","Seller 1 order: #19892",
+                     name,"Activation email: client@example.com"):
+            self.assertIn(line,admin[0])
+        self.assertEqual(b.apply_webhook(self.shop,self.token,payload(ref=19892))[0],200)
+        ctx=SimpleNamespace(job=SimpleNamespace(data=self.shop),bot=self.bot)
+        await b.notify_job(ctx)
+        self.assertEqual(b.apply_webhook(self.shop,self.token,payload(ref=19892))[0],200)
+        await b.notify_job(ctx)
+        buyer=[c.args[1] for c in self.bot.send_message.call_args_list if c.args[0]==99]
+        self.assertEqual(len(buyer),2)
+        self.assertIn(name,buyer[1])
+        self.assertIn("activation invitation has been sent",buyer[1])
+        self.assertNotIn("workspace",buyer[1])
+        self.assertEqual(self.order["status"],"Invite Sent")
+        self.assertEqual(self.tx["meta"]["fulfillment_status"],"completed")
+        self.assertEqual(self.shop.purchase_buyer_api_product.call_count,1)
+
+    async def test_generic_slot_late_callback_after_timeout_survives_restart(self):
+        mapping={"api_product_id":"future-sku","name":"Future Slot","isSlotProduct":True}
+        def supplier(*args,**kw):
+            self.token=kw["webhook_url"].rsplit("/",1)[1]
+            raise BuyerAPIError("timeout","timeout")
+        self.shop.purchase_buyer_api_product=Mock(side_effect=supplier)
+        self.assertFalse(await b.checkout(self.shop,self.context,mapping,self.order,self.tx,["client@example.com"]))
+        admin=[c.args[1] for c in self.bot.send_message.call_args_list if c.args[0]==101]
+        self.assertIn("Future Slot",admin[0])
+        self.assertIn("Not returned yet",admin[0])
+        self.shop.all_orders=copy.deepcopy(self.shop.all_orders)
+        self.shop.all_transactions=copy.deepcopy(self.shop.all_transactions)
+        self.assertEqual(b.apply_webhook(self.shop,self.token,payload(ref=19892))[0],200)
+        ctx=SimpleNamespace(job=SimpleNamespace(data=self.shop),bot=self.bot)
+        await b.notify_job(ctx)
+        await b.notify_job(ctx)
+        admin=[c.args[1] for c in self.bot.send_message.call_args_list if c.args[0]==101]
+        self.assertEqual(len(admin),2)
+        self.assertIn("SLOT ORDER UPDATE",admin[1])
+        self.assertIn("Seller 1 order: #19892",admin[1])
+        self.assertIn("Future Slot",admin[1])
+        buyer=[c.args[1] for c in self.bot.send_message.call_args_list if c.args[0]==99]
+        self.assertEqual(len(buyer),3)
+        self.assertIn("Future Slot",buyer[-1])
+        self.assertEqual(self.shop.purchase_buyer_api_product.call_count,1)
+
 
 class HTTPTests(unittest.TestCase):
     def make_handler(self, raw, size=None):
@@ -541,6 +628,25 @@ class LegacyRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.order["status"],"pending_support")
         self.assertEqual(self.shop.user_wallet,{99:10.0})
 
+    async def test_old_gemini_can_only_recover_after_reference_verification(self):
+        self.order.update(api_product_id="gemini",product="Gemini Family Slot",
+                          seller_order_codes=["19892"],
+                          activation_results=[{"email":"client@example.com","status":"pending_support",
+                                               "seller_order_code":"19892","delivered_count":0}])
+        self.shop.api_product_mappings={"gemini":{"api_product_id":"gemini","provider_id":"default",
+                                                    "name":"Gemini Family Slot","is_slot_product":True}}
+        pairs=b.legacy_recovery_attempts(self.shop,self.order)
+        self.assertEqual(pairs,[{"email":"client@example.com","order_code":"19892","status":"invite_sent"}])
+        self.assertFalse(b.recover_verified_legacy(self.shop,self.order,99,pairs))
+        self.assertFalse(b.recover_verified_legacy(self.shop,self.order,101,[{**pairs[0],"order_code":"wrong"}]))
+        self.assertTrue(b.recover_verified_legacy(self.shop,self.order,101,pairs))
+        self.assertFalse(b.recover_verified_legacy(self.shop,self.order,101,pairs))
+        bot=SimpleNamespace(send_message=AsyncMock())
+        await b.send_completion(self.shop,bot,self.order)
+        self.assertIn("Gemini Family Slot",bot.send_message.call_args.args[1])
+        self.assertEqual(self.order["status"],"Invite Sent")
+        self.shop.purchase_buyer_api_product.assert_not_called()
+
     async def test_legacy_recovery_persistence_failure_rolls_back(self):
         pairs=b.legacy_recovery_attempts(self.shop,self.order)
         before=copy.deepcopy(self.order)
@@ -571,7 +677,8 @@ class ActualCheckoutRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.context = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
         self.check = AsyncMock(return_value=True)
         self.facade = SimpleNamespace(checkout=self.check, valid_reference=b.valid_reference,
-                                      is_supplier_business_slot=b.is_supplier_business_slot)
+                                      is_supplier_business_slot=b.is_supplier_business_slot,
+                                      is_supplier_invitation_slot=b.is_supplier_invitation_slot)
         self.reservation = Mock(return_value=(self.order,self.tx))
         self.ns = dict(sys=sys, os=os, re=re, Decimal=Decimal, secrets=secrets, asyncio=asyncio,
                        ContextTypes=SimpleNamespace(DEFAULT_TYPE=object), BuyerAPIError=BuyerAPIError,
@@ -602,11 +709,36 @@ class ActualCheckoutRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.check.call_args.args[5],["client@example.com"])
         self.assertEqual(self.ns["api_purchase_in_progress"],set())
 
+    async def test_actual_customer_checkout_all_invite_slot_skus(self):
+        for name,flags in (
+            ("Slot Gemini AI Pro 5TB 6 Months (24H Warranty)",{"is_slot_product":True}),
+            ("Gemini AI Family",{"isSlotProduct":True}),
+            ("Other Slot",{"requires_customer_email":True}),
+            ("Brand New Product",{"is_slot_product":True}),
+        ):
+            with self.subTest(name=name):
+                self.mapping.clear()
+                self.mapping.update(api_product_id="new_unique_id",provider_id="default",name=name,
+                                    selling_price=4.5,requires_customer_email=True,**{k:v for k,v in flags.items()
+                                                                              if k!="requires_customer_email"})
+                self.ns["api_product_mappings"]={"new_unique_id":self.mapping}
+                self.check.reset_mock()
+                self.assertTrue(self.ns["is_current_seller_one_business_supplier_id"]("new_unique_id"))
+                self.assertTrue(await self.ns["process_api_shop_purchase"](self.context,99,"token",1,
+                                                                       ["client@example.com"],request_key="one"))
+                self.check.assert_awaited_once()
+                self.assertEqual(self.check.call_args.args[2],self.mapping)
+                self.assertEqual(self.ns["api_purchase_in_progress"],set())
+
     async def test_mapping_flags_and_provider_isolate_regular_products(self):
         identify=self.ns["seller_one_business_checkout_id"]
         self.assertIsNone(identify({**self.mapping,"provider_id":"seller2"}))
-        self.assertIsNone(identify({**self.mapping,"name":"Spotify Slot","custom_name":"ChatGPT Business Slot"}))
-        self.assertIsNone(identify({**self.mapping,"name":"ChatGPT Plus Slot"}))
+        self.assertEqual(identify({**self.mapping,"name":"Spotify Slot","custom_name":"ChatGPT Business Slot"}),
+                         self.mapping["api_product_id"])
+        self.assertEqual(identify({**self.mapping,"name":"ChatGPT Plus Slot"}),self.mapping["api_product_id"])
+        self.assertIsNone(identify({**self.mapping,"name":"Spotify Account","is_slot_product":False}))
+        self.assertIsNone(identify({**self.mapping,"name":"Spotify Account","is_slot_product":False,
+                                    "custom_name":"Slot ChatGPT Business"}))
         self.assertIsNone(identify({**self.mapping,"is_slot_product":False,"requires_customer_email":False}))
         self.assertEqual(identify({"provider_id":"default","api_product_id":"legacy"}),"w1_legacy")
         with patch.dict("os.environ",{"SELLER_ONE_BUSINESS_API_ENABLED":"1"}):
