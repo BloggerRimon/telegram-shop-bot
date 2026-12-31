@@ -627,3 +627,72 @@ def test_reimported_business_listing_records_email_invites_without_accounts(
     assert not order.get("delivered_items")
     assert saved["user_wallet"][str(uid)] == 5.5
 
+
+
+def test_seller1_gemini_slot_uses_pending_receipt_and_authenticated_completion(wallet, monkeypatch):
+    uid, email = 23, "gemini-buyer@example.com"
+    sku = "fixture-gemini-six-month"
+    name = "Slot Gemini AI Pro 5TB 6 Months (24H Warranty)"
+    mapping = {"api_product_id": sku, "provider_id": "default", "name": name,
+               "selling_price": 4.5, "enabled": True, "last_stock": 999,
+               "is_slot_product": True, "category_id": bot.DEFAULT_CATEGORY_ID}
+    monkeypatch.setattr(bot, "api_product_mappings", {sku: mapping})
+    monkeypatch.setattr(bot, "find_api_shop_mapping", lambda _: mapping)
+    monkeypatch.setattr(bot, "user_wallet", {uid: 10.0})
+    provider = {"enabled": True, "configured": True, "type": "telegram_buyer", "api_key": "test"}
+    monkeypatch.setattr(bot, "get_seller_api_provider", lambda *_: provider)
+    monkeypatch.setattr(bot, "_validate_buyer_api_config", lambda *_: provider)
+    monkeypatch.setattr(bot, "validate_api_shop_purchase", lambda *args: None)
+    monkeypatch.setattr(bot, "buyer_api_endpoint", lambda *args: "https://supplier.invalid/purchase")
+    monkeypatch.setattr(bot, "seller_api_purchase_path", lambda *_: "/purchase")
+    failure = AsyncMock()
+    monkeypatch.setattr(bot, "notify_admin_api_purchase_failure", failure)
+
+    def upstream(url, *, json, **options):
+        assert json["product_id"] == sku and json["customer_email"] == email
+        assert json["quantity"] == 1 and options["allow_redirects"] is False
+        assert json["webhook_url"].startswith(bot.PUBLIC_SITE_URL + bot.business_slot_delivery.PATH_PREFIX)
+        saved, = database.load_state()["all_orders"]
+        assert saved["supplier_product_id"] == sku
+        assert saved["seller_one_slot_product_name"] == name
+        assert json["webhook_url"].rsplit("/", 1)[-1] not in repr(saved)
+        return Mock(status_code=200, ok=True, json=lambda: {
+            "success": True, "data": {"orderCode": 19892, "status": "pending", "accounts": []},
+        })
+
+    post = Mock(side_effect=upstream)
+    monkeypatch.setattr(bot.requests, "post", post)
+    args = (wallet, uid, "gemini", 1, [email])
+    assert asyncio.run(bot.process_api_shop_purchase(*args, request_key="gemini-1")) is True
+    assert asyncio.run(bot.process_api_shop_purchase(*args, request_key="gemini-1")) is False
+    post.assert_called_once()
+    failure.assert_not_awaited()
+    saved = database.load_state()
+    order, = saved["all_orders"]
+    assert order["status"] == "Processing" and order["seller_order_code"] == "19892"
+    assert not order.get("delivery_review_required")
+    assert saved["user_wallet"][str(uid)] == 5.5
+    assert len(saved["all_transactions"]) == 1
+    assert saved["all_transactions"][0]["meta"]["fulfillment_status"] == "processing"
+    for admin_id in bot.ADMIN_IDS:
+        receipts = [c.args[1] for c in wallet.bot.send_message.await_args_list if c.args[0] == admin_id
+                    and "NEW SLOT ORDER" in c.args[1]]
+        assert len(receipts) == 1
+        assert name in receipts[0] and f"Shop order: #{order['id']}" in receipts[0]
+        assert email in receipts[0] and "Seller 1 order: #19892" in receipts[0]
+    buyer = [c.args[1] for c in wallet.bot.send_message.await_args_list if c.args[0] == uid]
+    assert sum(name in m and "confirmed!" in m for m in buyer) == 1
+    token = post.call_args.kwargs["json"]["webhook_url"].rsplit("/", 1)[-1]
+    completion = {"success": True, "event": "order_completed", "status": "completed",
+                  "orderCode": 19892, "email": email}
+    assert bot.business_slot_delivery.apply_webhook(bot, token, completion)[0] == 200
+    assert bot.business_slot_delivery.apply_webhook(bot, token, completion)[0] == 200
+    asyncio.run(bot.business_slot_delivery.send_completion(bot, wallet.bot, bot.all_orders[0]))
+    asyncio.run(bot.business_slot_delivery.send_completion(bot, wallet.bot, bot.all_orders[0]))
+    after = database.load_state()
+    assert after["all_orders"][0]["status"] == "Invite Sent"
+    assert after["all_transactions"][0]["meta"]["fulfillment_status"] == "completed"
+    assert after["user_wallet"][str(uid)] == 5.5
+    buyer = [c.args[1] for c in wallet.bot.send_message.await_args_list if c.args[0] == uid]
+    assert sum(name in m and "Order Completed!" in m for m in buyer) == 1
+    assert not any("ChatGPT Business" in m for m in buyer)
