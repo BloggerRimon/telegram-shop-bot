@@ -10204,8 +10204,10 @@ def ops_button(label, route):
 def order_review_keyboard(order):
     order_id = order["id"]
     if order.get("business_invite") and order.get("status") == "Processing":
+        manual_rows = [] if order.get("seller_one_slot_product_name") else [
+            [InlineKeyboardButton("Mark Invite Sent", callback_data=f"business_invite_sent:{order_id}")]]
         return InlineKeyboardMarkup([
-            [InlineKeyboardButton("Mark Invite Sent", callback_data=f"business_invite_sent:{order_id}")],
+            *manual_rows,
             [ops_button("Check Order", f"order:{order_id}"),
              ops_button("Customer Profile", f"profile:{order['user_id']}")],
         ])
@@ -10595,7 +10597,8 @@ def order_support_panel(order, supplier, page=0):
         [ops_button("Find another order", "order_lookup"), ops_button("Customer Profile", f"profile:{uid}")],
     ])
     if order.get("business_invite") and status == "Processing":
-        rows.append([InlineKeyboardButton("Mark Invite Sent", callback_data=f"business_invite_sent:{order_id}")])
+        if not order.get("seller_one_slot_product_name"):
+            rows.append([InlineKeyboardButton("Mark Invite Sent", callback_data=f"business_invite_sent:{order_id}")])
     else:
         rows.extend(order_review_keyboard(order).inline_keyboard[1:])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
@@ -12631,7 +12634,7 @@ def is_seller_one_business_purchase_id(api_product_id):
 
 
 def seller_one_business_checkout_id(mapping: dict) -> str | None:
-    """Recognize a current Seller 1 Business slot from its supplier metadata.
+    """Recognize Seller 1 invitation slots from supplier metadata (legacy name retained).
     Existing explicit legacy remaps retain their previous target. New mappings
     use their exact live supplier ID, not a stale hard-coded replacement.
     """
@@ -12642,7 +12645,7 @@ def seller_one_business_checkout_id(mapping: dict) -> str | None:
         return SELLER_ONE_BUSINESS_API_ID if business_invite_uses_seller_api(mapping) else None
     if is_seller_one_business_purchase_id(api_id):
         return SELLER_ONE_BUSINESS_API_ID
-    if not business_slot_delivery.is_supplier_business_slot(mapping):
+    if not business_slot_delivery.is_supplier_invitation_slot(mapping):
         return None
     return business_slot_delivery.valid_reference(api_id) or None
 
